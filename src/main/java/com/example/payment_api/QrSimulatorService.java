@@ -123,6 +123,53 @@ public class QrSimulatorService {
      * PaymentSplit -> PaymentSplitAllocation -> (SplitSession -> Payment if finalizing prior attempt).
      */
     @Transactional
+    public QrInitiationResult initiateStandaloneQr(Long masterTransactionId, String customerName) {
+        ensureSimulatorEnabled();
+        if (masterTransactionId == null) {
+            throw new IllegalArgumentException("Master transaction ID is required");
+        }
+        MasterTransaction master = masterRepository.findByIdForUpdate(masterTransactionId)
+                .orElseThrow(() -> new IllegalArgumentException("Master transaction not found: " + masterTransactionId));
+        if (!MasterTransaction.MODE_STANDALONE.equals(master.getTransactionMode())) {
+            throw new IllegalArgumentException("Master transaction is not STANDALONE: " + masterTransactionId);
+        }
+        if ("PAID".equalsIgnoreCase(master.getStatus()) || "OVERPAID".equalsIgnoreCase(master.getStatus())) {
+            throw new IllegalStateException("Master transaction is already paid");
+        }
+        BigDecimal amount = master.getRemainingAmount() != null && master.getRemainingAmount().compareTo(BigDecimal.ZERO) > 0
+                ? master.getRemainingAmount()
+                : master.getBillAmount();
+        String custName = (customerName != null && !customerName.isBlank())
+                ? customerName.trim()
+                : (master.getCustomerName() != null ? master.getCustomerName() : "Customer");
+        String attemptIdentifier = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+        String merchantOrderRef = SIMULATOR_ORDER_PREFIX + attemptIdentifier;
+
+        MasterTransactionService.AttemptReservation res = masterTransactionService.reserveAttempt(
+                master.getId(), null, "QR_SIMULATOR", "QR_SIMULATOR",
+                amount, custName, merchantOrderRef, null, true, false, null);
+
+        String rawEntropy = generateEntropy(32);
+        String signature = computeHmac(master.getId(), 0L, rawEntropy);
+        String rawToken = String.format("%s.%s.%s",
+                Base64.getUrlEncoder().withoutPadding().encodeToString(String.valueOf(master.getId()).getBytes(StandardCharsets.UTF_8)),
+                rawEntropy,
+                signature);
+        LocalDateTime expiresAt = LocalDateTime.now().plusMinutes(15);
+
+        return new QrInitiationResult(
+                null,
+                null,
+                custName,
+                amount,
+                res.payment().getId(),
+                rawToken,
+                merchantOrderRef,
+                expiresAt
+        );
+    }
+
+    @Transactional
     public QrInitiationResult initiateAllocationQr(Long splitId, Long allocationId) {
         ensureSimulatorEnabled();
 

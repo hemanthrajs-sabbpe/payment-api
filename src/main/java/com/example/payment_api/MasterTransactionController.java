@@ -195,6 +195,20 @@ public class MasterTransactionController {
                 pbl.setSupersedePending(true);
                 yield ResponseEntity.ok(sabbPePaymentService.preparePayment(pbl));
             }
+            case "QR_SIMULATOR" -> {
+                QrSimulatorService.QrInitiationResult sim =
+                        qrSimulatorService.initiateStandaloneQr(master.getId(), custName);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("paymentId", sim.paymentId());
+                out.put("amount", sim.amount());
+                out.put("status", "PENDING");
+                out.put("token", sim.qrToken());
+                out.put("expiresAt", sim.expiresAt());
+                out.put("gatewayProvider", "QR_SIMULATOR");
+                out.put("masterTransactionId", master.getId());
+                out.put("masterRef", master.getMasterRef());
+                yield ResponseEntity.status(HttpStatus.CREATED).body(out);
+            }
             default -> throw new IllegalArgumentException("Unsupported gateway provider for standalone retry: " + provider);
         };
     }
