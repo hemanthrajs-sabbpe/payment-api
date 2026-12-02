@@ -14,6 +14,10 @@ export default function PayByLinkPage() {
   const [generatedLink, setGeneratedLink] = useState('')
   const [paymentId, setPaymentId] = useState(null)
   const [pblResult, setPblResult] = useState(null)
+  const [idempotencyKey] = useState(() =>
+    (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `pbl-${Date.now()}-${Math.random().toString(16).slice(2)}`)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -85,6 +89,9 @@ export default function PayByLinkPage() {
         productInfo: description.trim() || 'Pay by Link',
         email: email.trim(),
         phone: digits.length === 12 ? digits.slice(2) : digits,
+        masterTransactionId: pblResult?.masterTransactionId || undefined,
+        idempotencyKey,
+        supersedePending: Boolean(pblResult?.masterTransactionId),
       })
       const id = findPaymentId(result)
       const url = findCheckoutUrl(result)

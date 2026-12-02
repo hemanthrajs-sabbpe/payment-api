@@ -99,6 +99,18 @@ public class GlobalExceptionHandler {
         );
     }
 
+    // BUSINESS STATE CONFLICTS (already paid, invalid state transition, ledger-linked delete)
+    @ExceptionHandler(IllegalStateException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public Map<String, String> handleIllegalState(
+            IllegalStateException exception) {
+
+        return Map.of(
+                "message",
+                exception.getMessage() != null ? exception.getMessage() : "Invalid business state transition."
+        );
+    }
+
     // AUTHORIZATION / SECURITY EXCEPTIONS
     @ExceptionHandler({
             SecurityException.class,

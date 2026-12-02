@@ -5,6 +5,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +22,10 @@ public class PaymentService {
     private final EasebuzzService easebuzzService;
     private final PaymentSplitAllocationRepository allocationRepository;
     private final PaymentSplitService paymentSplitService;
+    private final MasterTransactionService masterTransactionService;
+    private final PaymentAttemptRepository attemptRepository;
+    private final TransactionLockCoordinator lockCoordinator;
+    private final PaymentReceiptTokenService receiptTokenService;
 
     @Value("${payment.callback.secret}")
     private String callbackSecret;
@@ -33,27 +40,58 @@ public class PaymentService {
             PaymentRepository paymentRepository,
             EasebuzzService easebuzzService,
             PaymentSplitAllocationRepository allocationRepository,
-            PaymentSplitService paymentSplitService) {
+            PaymentSplitService paymentSplitService,
+            MasterTransactionService masterTransactionService,
+            PaymentAttemptRepository attemptRepository,
+            TransactionLockCoordinator lockCoordinator,
+            PaymentReceiptTokenService receiptTokenService) {
         this.paymentRepository = paymentRepository;
         this.easebuzzService = easebuzzService;
         this.allocationRepository = allocationRepository;
         this.paymentSplitService = paymentSplitService;
+        this.masterTransactionService = masterTransactionService;
+        this.attemptRepository = attemptRepository;
+        this.lockCoordinator = lockCoordinator;
+        this.receiptTokenService = receiptTokenService;
     }
 
     // CREATE PAYMENT: client-supplied status is not trusted.
+    @Transactional
     public Payment createPayment(PaymentRequest request) {
-        Payment payment = new Payment(
-                request.getCustomerName(),
-                request.getAmount(),
-                "PENDING"
-        );
+        BigDecimal bill = BigDecimal.valueOf(request.getAmount()).setScale(2, RoundingMode.HALF_UP);
+        MasterTransactionService.MasterCreateResult masterRes =
+                masterTransactionService.createOrGetStandaloneMaster(
+                        bill,
+                        "INR",
+                        request.getOriginalOrderRef(),
+                        request.getIdempotencyKey(),
+                        request.getOrganizationId(),
+                        null,
+                        request.getCustomerName(),
+                        null,
+                        null
+                );
 
-        return paymentRepository.save(payment);
+        MasterTransactionService.AttemptReservation reservation =
+                masterTransactionService.reserveAttempt(
+                        masterRes.master().getId(),
+                        null,
+                        "MANUAL",
+                        "MANUAL",
+                        bill,
+                        request.getCustomerName(),
+                        null,
+                        null,
+                        false,
+                        false,
+                        null
+                );
+        return reservation.payment();
     }
 
-    // GET ALL PAYMENTS
+    // GET AUTHORIZED PAYMENTS (scoped to current user / active orgs, excluding LEGACY_UNASSIGNED)
     public List<Payment> getAllPayments() {
-        return paymentRepository.findAll();
+        return masterTransactionService.getAuthorizedPaymentsForCurrentUser();
     }
 
     // GET PAYMENT BY ID
@@ -65,10 +103,10 @@ public class PaymentService {
     // UPDATE PAYMENT: ordinary API requests cannot change payment status.
     @Transactional
     public Payment updatePayment(Long id, PaymentRequest request) {
-        Payment existingPayment = paymentRepository.findById(id)
+        Payment existingPayment = paymentRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new PaymentNotFoundException(id));
+        masterTransactionService.authorizePaymentAccess(existingPayment);
 
-        // Keep gateway-controlled payment details immutable through this endpoint.
         if (hasGatewayReference(existingPayment)) {
             throw new IllegalStateException(
                     "Gateway-linked payments cannot be edited through the general update endpoint");
@@ -80,45 +118,133 @@ public class PaymentService {
 
         existingPayment.setCustomerName(request.getCustomerName());
         existingPayment.setAmount(request.getAmount());
-        // Intentionally do not copy request.getStatus().
         return paymentRepository.save(existingPayment);
     }
 
     // DELETE PAYMENT
+    @Transactional
     public void deletePayment(Long id) {
-        Payment existingPayment = paymentRepository.findById(id)
+        Payment existingPayment = paymentRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new PaymentNotFoundException(id));
+        masterTransactionService.authorizePaymentAccess(existingPayment);
 
         if (hasGatewayReference(existingPayment)
                 || "SUCCESS".equalsIgnoreCase(normalizeStatus(existingPayment.getStatus()))) {
             throw new IllegalStateException(
                     "Gateway-linked or successful payment records cannot be deleted through this endpoint");
         }
+        if (attemptRepository.findByPaymentId(id).isPresent()) {
+            throw new IllegalStateException(
+                    "Ledger-linked payment attempts cannot be deleted; historical audit trail must be preserved");
+        }
 
         paymentRepository.delete(existingPayment);
     }
 
     // INITIATE EASEBUZZ SANDBOX PAYMENT
-    // Repository saves commit independently; provider failures can persist INITIATION_FAILED.
-    public Map<String, Object> initiateEasebuzzPayment(
-            EasebuzzPaymentRequest request) {
+    public Map<String, Object> initiateEasebuzzPayment(EasebuzzPaymentRequest request) {
+        MasterTransaction master = resolveOrCreateStandaloneMaster(request);
+        boolean supersedePending = Boolean.TRUE.equals(request.getSupersedePending());
+        return executeEasebuzzAttempt(master, request, supersedePending);
+    }
 
-        String transactionId = "TXN-" + UUID.randomUUID()
-                .toString().replace("-", "");
+    // REGENERATE / RETRY EASEBUZZ PAYMENT ON SAME MASTER TRANSACTION
+    public Map<String, Object> regenerateEasebuzzPayment(Long previousPaymentId, EasebuzzPaymentRequest request) {
+        Payment previous = paymentRepository.findById(previousPaymentId)
+                .orElseThrow(() -> new PaymentNotFoundException(previousPaymentId));
+        masterTransactionService.authorizePaymentAccess(previous);
 
-        Payment payment = new Payment(
+        PaymentAttempt prevAttempt = attemptRepository.findByPaymentId(previousPaymentId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Payment #" + previousPaymentId + " is not linked to a master transaction."));
+
+        if ("SUCCESS".equalsIgnoreCase(previous.getStatus()) || "REFUNDED".equalsIgnoreCase(previous.getStatus())) {
+            throw new IllegalStateException("Payment #" + previousPaymentId + " is already " + previous.getStatus() + ".");
+        }
+
+        MasterTransaction master = masterTransactionService.resolveMasterByIdOrRef(
+                String.valueOf(prevAttempt.getMasterTransactionId()));
+
+        if (prevAttempt.getAllocationId() != null && master.getSplitId() != null) {
+            return paymentSplitService.initiateEasebuzzAllocationPayment(
+                    master.getSplitId(),
+                    prevAttempt.getAllocationId(),
+                    request.getEmail(),
+                    request.getPhone()
+            );
+        }
+
+        return executeEasebuzzAttempt(master, request, true);
+    }
+
+    private MasterTransaction resolveOrCreateStandaloneMaster(EasebuzzPaymentRequest request) {
+        if (request.getMasterTransactionId() != null) {
+            MasterTransaction m = masterTransactionService.resolveMasterByIdOrRef(
+                    String.valueOf(request.getMasterTransactionId()));
+            masterTransactionService.authorizeMasterAccess(m);
+            return m;
+        }
+        if (isNotBlank(request.getMasterRef())) {
+            MasterTransaction m = masterTransactionService.resolveMasterByIdOrRef(request.getMasterRef());
+            masterTransactionService.authorizeMasterAccess(m);
+            return m;
+        }
+        return masterTransactionService.createOrGetStandaloneMaster(
+                request.getAmount(),
+                "INR",
+                request.getOriginalOrderRef(),
+                request.getIdempotencyKey(),
+                request.getOrganizationId(),
+                null,
                 request.getFirstname(),
-                request.getAmount().doubleValue(),
-                "PENDING"
+                request.getEmail(),
+                request.getPhone()
+        ).master();
+    }
+
+    private Map<String, Object> executeEasebuzzAttempt(
+            MasterTransaction master,
+            EasebuzzPaymentRequest request,
+            boolean supersedePending) {
+
+        BigDecimal amount = request.getAmount().setScale(2, RoundingMode.HALF_UP);
+        if (amount.compareTo(master.getBillAmount().setScale(2, RoundingMode.HALF_UP)) != 0
+                && MasterTransaction.MODE_STANDALONE.equals(master.getTransactionMode())) {
+            throw new IllegalArgumentException(
+                    "Attempt amount " + amount + " does not match master bill amount " + master.getBillAmount());
+        }
+
+        String transactionId = "TXN-" + UUID.randomUUID().toString().replace("-", "");
+        MasterTransactionService.AttemptReservation reservation = masterTransactionService.reserveAttempt(
+                master.getId(),
+                null,
+                "EASEBUZZ",
+                "EASEBUZZ",
+                amount,
+                request.getFirstname(),
+                null,
+                transactionId,
+                !supersedePending,
+                supersedePending,
+                null
         );
 
-        payment.setTransactionId(transactionId);
+        Payment payment = reservation.payment();
+        PaymentAttempt attempt = reservation.attempt();
+
+        if (reservation.reused() && isNotBlank(payment.getPaymentUrl())) {
+            return buildEasebuzzInitiationResponse(master, attempt, payment, payment.getPaymentUrl(),
+                    "Existing active Easebuzz checkout reused.");
+        }
+
+        String merchantOrderRef = "EBZ-" + master.getId() + "-ATT-" + attempt.getAttemptNumber();
+        payment.setMerchantOrderRef(merchantOrderRef);
         payment = paymentRepository.save(payment);
 
         try {
             String checkoutUrl = easebuzzService.initiatePayment(
                     transactionId,
-                    request.getAmount(),
+                    amount,
                     request.getProductinfo(),
                     request.getFirstname(),
                     request.getEmail(),
@@ -127,36 +253,58 @@ public class PaymentService {
                     failureUrl
             );
 
-            Map<String, Object> response = new LinkedHashMap<>();
-            response.put("paymentId", payment.getId());
-            response.put("transactionId", transactionId);
-            response.put("amount", request.getAmount());
-            response.put("status", "PENDING");
-            response.put("checkoutUrl", checkoutUrl);
-            response.put("message",
+            payment.setPaymentUrl(checkoutUrl);
+            payment = paymentRepository.save(payment);
+            masterTransactionService.markAttemptPending(payment.getId(), null, checkoutUrl, transactionId);
+
+            return buildEasebuzzInitiationResponse(master, attempt, payment, checkoutUrl,
                     "Payment initiated. Complete checkout to continue.");
-
-            return response;
-
         } catch (RuntimeException ex) {
-            payment.setStatus("INITIATION_FAILED");
-            paymentRepository.save(payment);
+            masterTransactionService.markAttemptInitiationFailed(payment.getId(), ex.getMessage());
             throw ex;
         }
     }
 
-    // EXISTING CUSTOM CALLBACK — retained, but cannot independently declare SUCCESS.
+    private Map<String, Object> buildEasebuzzInitiationResponse(
+            MasterTransaction master,
+            PaymentAttempt attempt,
+            Payment payment,
+            String checkoutUrl,
+            String message) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("paymentId", payment.getId());
+        response.put("transactionId", payment.getTransactionId());
+        response.put("merchantOrderRef", payment.getMerchantOrderRef());
+        response.put("amount", attempt.getAttemptAmount());
+        response.put("status", "PENDING");
+        response.put("checkoutUrl", checkoutUrl);
+        response.put("paymentUrl", checkoutUrl);
+        response.put("masterTransactionId", master.getId());
+        response.put("masterRef", master.getMasterRef());
+        response.put("attemptNumber", attempt.getAttemptNumber());
+        if (receiptTokenService != null) {
+            response.put("receiptToken", receiptTokenService.generateReceiptToken(payment));
+        }
+        response.put("message", message);
+        return response;
+    }
+
+    // EXISTING CUSTOM CALLBACK — retained, constant-time secret check, cannot declare SUCCESS.
     @Transactional
     public Payment updatePaymentStatus(PaymentCallbackRequest request) {
-
         if (callbackSecret == null || request.getSecret() == null
-                || !callbackSecret.equals(request.getSecret())) {
+                || !MessageDigest.isEqual(
+                        callbackSecret.getBytes(StandardCharsets.UTF_8),
+                        request.getSecret().getBytes(StandardCharsets.UTF_8))) {
             throw new InvalidCallbackSecretException();
         }
 
-        Payment payment = paymentRepository.findById(request.getPaymentId())
-                .orElseThrow(() ->
-                        new PaymentNotFoundException(request.getPaymentId()));
+        TransactionLockCoordinator.LockedBundle locks =
+                lockCoordinator.acquireLocksForPayment(request.getPaymentId(), null);
+        Payment payment = locks.payment();
+        if (payment == null) {
+            throw new PaymentNotFoundException(request.getPaymentId());
+        }
 
         String requestedStatus = normalizeStatus(request.getStatus());
         String currentStatus = normalizeStatus(payment.getStatus());
@@ -172,60 +320,65 @@ public class PaymentService {
             throw new IllegalArgumentException("Unsupported callback payment status");
         }
 
-        if ("SUCCESS".equals(currentStatus)) {
-            // Never downgrade a successful payment from a later callback.
+        if ("SUCCESS".equals(currentStatus) || "REFUNDED".equals(currentStatus)) {
             return payment;
         }
 
         payment.setStatus(requestedStatus);
-        return paymentRepository.save(payment);
+        Payment saved = paymentRepository.save(payment);
+        masterTransactionService.syncAttemptAndMasterForPayment(
+                saved.getId(), requestedStatus, null, null, null, "Callback marked " + requestedStatus);
+
+        if (locks.allocation() != null) {
+            paymentSplitService.recordFailedPayment(
+                    locks.allocation().getSplitId(),
+                    locks.allocation().getId(),
+                    saved.getId(),
+                    requestedStatus
+            );
+        }
+        return saved;
     }
 
     // PROCESS EASEBUZZ CALLBACK
     @Transactional
-    public Payment processEasebuzzCallback(
-            EasebuzzCallbackRequest callback) {
-
-        // Verify the callback hash before trusting any callback fields.
+    public Payment processEasebuzzCallback(EasebuzzCallbackRequest callback) {
         if (!easebuzzService.verifyCallback(callback)) {
-            throw new IllegalArgumentException(
-                    "Invalid Easebuzz callback hash");
+            throw new IllegalArgumentException("Invalid Easebuzz callback hash");
         }
 
         if (callback.getTxnid() == null || callback.getTxnid().isBlank()
                 || callback.getAmount() == null || callback.getAmount().isBlank()
                 || callback.getStatus() == null || callback.getStatus().isBlank()) {
-            throw new IllegalArgumentException(
-                    "Easebuzz callback is missing required transaction fields");
+            throw new IllegalArgumentException("Easebuzz callback is missing required transaction fields");
         }
 
-        // Find the original payment by transaction ID.
-        Payment payment = paymentRepository
-                .findByTransactionId(callback.getTxnid())
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Payment transaction not found"));
+        Payment lookup = paymentRepository.findByTransactionId(callback.getTxnid())
+                .orElseThrow(() -> new IllegalArgumentException("Payment transaction not found"));
 
-        // Verify the amount.
+        TransactionLockCoordinator.LockedBundle locks =
+                lockCoordinator.acquireLocksForPayment(lookup.getId(), null);
+        Payment payment = locks.payment();
+        if (payment == null) {
+            throw new PaymentNotFoundException(lookup.getId());
+        }
+
         final BigDecimal receivedAmount;
         try {
             receivedAmount = new BigDecimal(callback.getAmount().trim());
         } catch (NumberFormatException ex) {
-            throw new IllegalArgumentException(
-                    "Invalid amount in Easebuzz callback", ex);
+            throw new IllegalArgumentException("Invalid amount in Easebuzz callback", ex);
         }
 
         BigDecimal storedAmount = BigDecimal.valueOf(payment.getAmount());
-
         if (receivedAmount.compareTo(storedAmount) != 0) {
-            throw new IllegalArgumentException(
-                    "Payment amount does not match");
+            throw new IllegalArgumentException("Payment amount does not match");
         }
 
         String result = callback.getStatus().trim().toLowerCase(Locale.ROOT);
         String currentStatus = normalizeStatus(payment.getStatus());
 
         if ("SUCCESS".equals(currentStatus)) {
-            // A later failure/unknown callback must not downgrade a verified success.
             if ("success".equals(result)) {
                 return payment;
             }
@@ -238,22 +391,37 @@ public class PaymentService {
         } else if ("failure".equals(result) || "failed".equals(result)) {
             payment.setStatus("FAILED");
         } else {
-            throw new IllegalArgumentException(
-                    "Unrecognized Easebuzz payment status");
+            throw new IllegalArgumentException("Unrecognized Easebuzz payment status");
         }
 
         Payment savedPayment = paymentRepository.save(payment);
 
-        // If this payment is linked to a split allocation, synchronize the allocation within the same transaction.
-        // If allocation synchronization fails, the transaction rolls back so payment does not remain falsely SUCCESS.
-        if ("SUCCESS".equalsIgnoreCase(savedPayment.getStatus())) {
-            Optional<PaymentSplitAllocation> allocOpt = allocationRepository.findByPaymentId(savedPayment.getId());
-            if (allocOpt.isPresent()) {
-                PaymentSplitAllocation alloc = allocOpt.get();
+        masterTransactionService.syncAttemptAndMasterForPayment(
+                savedPayment.getId(),
+                savedPayment.getStatus(),
+                savedPayment.getTransactionId(),
+                null,
+                "EASEBUZZ",
+                "FAILED".equals(savedPayment.getStatus()) ? "Easebuzz checkout failed" : null
+        );
+
+        PaymentSplitAllocation alloc = locks.allocation() != null
+                ? locks.allocation()
+                : allocationRepository.findByPaymentId(savedPayment.getId()).orElse(null);
+
+        if (alloc != null && savedPayment.getId().equals(alloc.getPaymentId())) {
+            if ("SUCCESS".equalsIgnoreCase(savedPayment.getStatus())) {
                 paymentSplitService.recordSuccessfulPayment(
                         alloc.getSplitId(),
                         alloc.getId(),
                         savedPayment.getId()
+                );
+            } else if ("FAILED".equalsIgnoreCase(savedPayment.getStatus())) {
+                paymentSplitService.recordFailedPayment(
+                        alloc.getSplitId(),
+                        alloc.getId(),
+                        savedPayment.getId(),
+                        "FAILED"
                 );
             }
         }

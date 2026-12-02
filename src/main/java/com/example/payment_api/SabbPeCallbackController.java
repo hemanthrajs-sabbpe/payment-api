@@ -17,17 +17,23 @@ public class SabbPeCallbackController {
     private final SabbPeStatusService sabbPeStatusService;
     private final PaymentSplitAllocationRepository allocationRepository;
     private final PaymentSplitService paymentSplitService;
+    private final TransactionLockCoordinator lockCoordinator;
+    private final MasterTransactionService masterTransactionService;
 
     public SabbPeCallbackController(
             PaymentRepository paymentRepository,
             SabbPeStatusService sabbPeStatusService,
             PaymentSplitAllocationRepository allocationRepository,
-            PaymentSplitService paymentSplitService) {
+            PaymentSplitService paymentSplitService,
+            TransactionLockCoordinator lockCoordinator,
+            MasterTransactionService masterTransactionService) {
 
         this.paymentRepository = paymentRepository;
         this.sabbPeStatusService = sabbPeStatusService;
         this.allocationRepository = allocationRepository;
         this.paymentSplitService = paymentSplitService;
+        this.lockCoordinator = lockCoordinator;
+        this.masterTransactionService = masterTransactionService;
     }
 
     @PostMapping("/callback")
@@ -77,7 +83,9 @@ public class SabbPeCallbackController {
                     .body("Payment not found");
         }
 
-        Payment payment = optionalPayment.get();
+        TransactionLockCoordinator.LockedBundle locks =
+                lockCoordinator.acquireLocksForPayment(optionalPayment.get().getId(), null);
+        Payment payment = locks.payment() != null ? locks.payment() : optionalPayment.get();
 
         // 6. Validate the Pay By Link reference.
         if (isBlank(payment.getPblOrderRef())
@@ -195,6 +203,15 @@ public class SabbPeCallbackController {
                     paymentRepository.save(payment);
                 }
 
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        payment.getId(),
+                        "SUCCESS",
+                        payment.getTransactionId(),
+                        verifiedStatus.masterTransactionId(),
+                        "PBL",
+                        null
+                );
+
                 // Update a linked split allocation, if one exists.
                 Optional<PaymentSplitAllocation> successfulAllocation =
                         allocationRepository.findByPaymentId(payment.getId());
@@ -216,31 +233,53 @@ public class SabbPeCallbackController {
             case "PENDING":
 
                 // Never downgrade an already successful payment.
-                if (!"SUCCESS".equalsIgnoreCase(payment.getStatus())) {
+                if (!"SUCCESS".equalsIgnoreCase(payment.getStatus())
+                        && !"REFUNDED".equalsIgnoreCase(payment.getStatus())) {
 
                     payment.setStatus("PENDING");
                     paymentRepository.save(payment);
+                    masterTransactionService.syncAttemptAndMasterForPayment(
+                            payment.getId(), "PENDING", null, null, null, null);
                 }
 
                 return ResponseEntity.accepted()
                         .body("Payment is still pending at SabbPe");
 
+            case "REFUNDED":
+                if (!"SUCCESS".equalsIgnoreCase(payment.getStatus())
+                        && !"REFUNDED".equalsIgnoreCase(payment.getStatus())) {
+                    return ResponseEntity.status(HttpStatus.CONFLICT)
+                            .body("Refund reported for payment that was not SUCCESS; manual reconciliation required");
+                }
+                String refundRef = !isBlank(verifiedStatus.masterTransactionId())
+                        ? "SABBPE-REF-" + verifiedStatus.masterTransactionId().trim()
+                        : "SABBPE-REF-PAY-" + payment.getId();
+                masterTransactionService.applyVerifiedRefund(
+                        payment.getId(),
+                        refundRef,
+                        BigDecimal.valueOf(payment.getAmount()),
+                        "SABBPE_CALLBACK_VERIFIED"
+                );
+                return ResponseEntity.ok("Payment status verified as REFUNDED");
+
             case "FAILED":
             case "CANCELLED":
             case "TIMEOUT":
-            case "REFUNDED":
 
                 // Never overwrite SUCCESS with a failure status.
-                if ("SUCCESS".equalsIgnoreCase(payment.getStatus())) {
+                if ("SUCCESS".equalsIgnoreCase(payment.getStatus())
+                        || "REFUNDED".equalsIgnoreCase(payment.getStatus())) {
 
                     return ResponseEntity.status(HttpStatus.CONFLICT)
                             .body(
-                                    "Payment is already SUCCESS; "
+                                    "Payment is already " + payment.getStatus() + "; "
                                     + "manual reconciliation required");
                 }
 
                 payment.setStatus(status);
                 paymentRepository.save(payment);
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        payment.getId(), status, null, null, null, "Verified " + status);
 
                 // Update the linked split allocation, if applicable.
                 Optional<PaymentSplitAllocation> failedAllocation =

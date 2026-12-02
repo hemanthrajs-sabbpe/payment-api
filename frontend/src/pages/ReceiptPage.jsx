@@ -6,10 +6,11 @@ const API_BASE_URL = (typeof window !== 'undefined' && window.location.hostname 
   ? ('http://' + window.location.hostname + ':8080/api')
   : 'http://localhost:8080/api'
 
-function getAuthHeaders() {
+function getAuthHeaders(receiptToken = '') {
   const headers = { Accept: 'application/json' }
   const token = localStorage.getItem('jwtToken')
   if (token) headers.Authorization = `Bearer ${token}`
+  if (receiptToken) headers['X-Receipt-Token'] = receiptToken
   return headers
 }
 
@@ -46,9 +47,12 @@ export default function ReceiptPage() {
     }
     setError('')
     try {
-      const response = await fetch(`${API_BASE_URL}/payments/${paymentId}`, {
+      const paymentUrl = queryToken
+        ? `${API_BASE_URL}/payments/${paymentId}?token=${encodeURIComponent(queryToken)}`
+        : `${API_BASE_URL}/payments/${paymentId}`
+      const response = await fetch(paymentUrl, {
         method: 'GET',
-        headers: getAuthHeaders(),
+        headers: getAuthHeaders(queryToken || ''),
       })
       if (!response.ok) {
         throw new Error(`Payment record #${paymentId} not found (${response.status})`)
@@ -88,9 +92,12 @@ export default function ReceiptPage() {
           }
 
           // Refetch fresh payment representation from database
-          const refRes = await fetch(`${API_BASE_URL}/payments/${paymentId}`, {
+          const refUrl = activeToken
+            ? `${API_BASE_URL}/payments/${paymentId}?token=${encodeURIComponent(activeToken)}`
+            : `${API_BASE_URL}/payments/${paymentId}`
+          const refRes = await fetch(refUrl, {
             method: 'GET',
-            headers: getAuthHeaders(),
+            headers: getAuthHeaders(activeToken || ''),
           })
           if (refRes.ok) {
             data = await refRes.json()

@@ -41,9 +41,13 @@ export function getPayments() {
   return apiRequest('/payments')
 }
 
-// Fetch one payment by its database ID
-export function getPaymentById(id) {
-  return apiRequest(`/payments/${encodeURIComponent(id)}`)
+// Fetch one payment by its database ID (supports optional HMAC receipt token)
+export function getPaymentById(id, receiptToken = '') {
+  const token = receiptToken ? String(receiptToken).trim() : ''
+  const query = token ? `?token=${encodeURIComponent(token)}` : ''
+  return apiRequest(`/payments/${encodeURIComponent(id)}${query}`, {
+    ...(token ? { headers: { 'X-Receipt-Token': token } } : {}),
+  })
 }
 
 // Initiate a payment using the Easebuzz sandbox
@@ -220,6 +224,50 @@ export function getBusinessCategories() {
 // Fetch all available organizations
 export function getOrganizations() {
   return apiRequest('/organizations')
+}
+
+// ==========================================
+// UNIFIED MASTER TRANSACTION LEDGER APIs
+// ==========================================
+
+export function createOrGetMasterTransaction(payload) {
+  return apiRequest('/master-transactions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getMasterLedger(params = {}) {
+  const qs = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      qs.set(k, String(v).trim())
+    }
+  })
+  const query = qs.toString()
+  return apiRequest(`/master-transactions${query ? `?${query}` : ''}`)
+}
+
+export function getMasterLedgerDetail(masterIdOrRef) {
+  return apiRequest(`/master-transactions/${encodeURIComponent(masterIdOrRef)}`)
+}
+
+export function retryMasterTransaction(masterIdOrRef, payload) {
+  return apiRequest(`/master-transactions/${encodeURIComponent(masterIdOrRef)}/retry`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getLegacyUnassignedTransactions(page = 0, size = 20) {
+  return apiRequest(`/admin/legacy-transactions?page=${encodeURIComponent(page)}&size=${encodeURIComponent(size)}`)
+}
+
+export function assignLegacyTransactionOwner(masterId, payload) {
+  return apiRequest(`/admin/legacy-transactions/${encodeURIComponent(masterId)}/assign-owner`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 // ==========================================

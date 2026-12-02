@@ -21,17 +21,23 @@ public class SabbPeReconciliationService {
     private final PaymentSplitAllocationRepository allocationRepository;
     private final PaymentSplitService paymentSplitService;
     private final SabbPeStatusService sabbPeStatusService;
+    private final TransactionLockCoordinator lockCoordinator;
+    private final MasterTransactionService masterTransactionService;
 
     public SabbPeReconciliationService(
             PaymentRepository paymentRepository,
             PaymentSplitAllocationRepository allocationRepository,
             PaymentSplitService paymentSplitService,
-            SabbPeStatusService sabbPeStatusService) {
+            SabbPeStatusService sabbPeStatusService,
+            TransactionLockCoordinator lockCoordinator,
+            MasterTransactionService masterTransactionService) {
 
         this.paymentRepository = paymentRepository;
         this.allocationRepository = allocationRepository;
         this.paymentSplitService = paymentSplitService;
         this.sabbPeStatusService = sabbPeStatusService;
+        this.lockCoordinator = lockCoordinator;
+        this.masterTransactionService = masterTransactionService;
     }
 
     public Map<String, Object> reconcilePendingPayments() {
@@ -155,19 +161,23 @@ public class SabbPeReconciliationService {
     }
 
     @Transactional
-    public boolean reconcilePayment(Payment payment) {
+    public boolean reconcilePayment(Payment inputPayment) {
 
-        if (payment == null
-                || payment.getId() == null
-                || isBlank(payment.getPblOrderRef())
-                || isBlank(payment.getMerchantOrderRef())
-                || payment.getAmount() == null
-                || payment.getAmount() <= 0) {
+        if (inputPayment == null
+                || inputPayment.getId() == null
+                || isBlank(inputPayment.getPblOrderRef())
+                || isBlank(inputPayment.getMerchantOrderRef())
+                || inputPayment.getAmount() == null
+                || inputPayment.getAmount() <= 0) {
 
             throw new IllegalArgumentException(
                     "Payment is missing required reconciliation fields."
             );
         }
+
+        TransactionLockCoordinator.LockedBundle locks =
+                lockCoordinator.acquireLocksForPayment(inputPayment.getId(), null);
+        Payment payment = locks.payment() != null ? locks.payment() : inputPayment;
 
         logger.info(
                 "[SabbPe Reconciliation] Checking payment ID {}",
@@ -210,6 +220,9 @@ public class SabbPeReconciliationService {
 
                 payment.setTransactionId(response.masterTransactionId().trim());
                 paymentRepository.save(payment);
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        payment.getId(), "SUCCESS", payment.getTransactionId(),
+                        response.masterTransactionId(), null, null);
 
                 logger.info(
                         "[SabbPe Reconciliation] Filled missing transaction ID "
@@ -217,6 +230,19 @@ public class SabbPeReconciliationService {
                         payment.getId()
                 );
 
+                return true;
+            }
+
+            if ("REFUNDED".equals(gatewayStatus)) {
+                String refId = !isBlank(response.masterTransactionId())
+                        ? "SABBPE-REF-" + response.masterTransactionId().trim()
+                        : "SABBPE-REF-PAY-" + payment.getId();
+                masterTransactionService.applyVerifiedRefund(
+                        payment.getId(),
+                        refId,
+                        java.math.BigDecimal.valueOf(payment.getAmount()),
+                        "SABBPE_RECONCILIATION_VERIFIED"
+                );
                 return true;
             }
 
@@ -241,6 +267,9 @@ public class SabbPeReconciliationService {
                 }
 
                 paymentRepository.save(payment);
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        payment.getId(), "SUCCESS", payment.getTransactionId(),
+                        response.masterTransactionId(), null, null);
 
                 logger.info(
                         "[SabbPe Reconciliation] Payment ID {} updated to SUCCESS.",
@@ -249,12 +278,25 @@ public class SabbPeReconciliationService {
 
                 return true;
 
+            case "REFUNDED":
+                masterTransactionService.applyVerifiedRefund(
+                        payment.getId(),
+                        !isBlank(response.masterTransactionId())
+                                ? "SABBPE-REF-" + response.masterTransactionId().trim()
+                                : "SABBPE-REF-PAY-" + payment.getId(),
+                        java.math.BigDecimal.valueOf(payment.getAmount()),
+                        "SABBPE_RECONCILIATION_VERIFIED"
+                );
+                return true;
+
             case "FAILED":
             case "CANCELLED":
             case "TIMEOUT":
-            case "REFUNDED":
                 payment.setStatus(gatewayStatus);
                 paymentRepository.save(payment);
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        payment.getId(), gatewayStatus, null, null, null,
+                        "Reconciliation verified " + gatewayStatus);
 
                 logger.info(
                         "[SabbPe Reconciliation] Payment ID {} updated to {}.",

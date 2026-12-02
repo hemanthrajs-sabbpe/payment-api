@@ -16,6 +16,10 @@ public class PaymentRequest {
     @NotBlank(message = "Status is required")
     private String status;
 
+    private String originalOrderRef;
+    private String idempotencyKey;
+    private String organizationId;
+
     public PaymentRequest() {
     }
 
@@ -42,4 +46,11 @@ public class PaymentRequest {
     public void setStatus(String status) {
         this.status = status;
     }
+
+    public String getOriginalOrderRef() { return originalOrderRef; }
+    public void setOriginalOrderRef(String originalOrderRef) { this.originalOrderRef = originalOrderRef; }
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public void setIdempotencyKey(String idempotencyKey) { this.idempotencyKey = idempotencyKey; }
+    public String getOrganizationId() { return organizationId; }
+    public void setOrganizationId(String organizationId) { this.organizationId = organizationId; }
 }

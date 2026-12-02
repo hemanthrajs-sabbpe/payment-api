@@ -17,6 +17,10 @@ export default function QrPaymentsPage() {
   const [checkingStatus, setCheckingStatus] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
   const [copied, setCopied] = useState(false)
+  const [idempotencyKey] = useState(() =>
+    (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `qr-${Date.now()}-${Math.random().toString(16).slice(2)}`)
 
   const handleGenerate = async (e) => {
     e.preventDefault()
@@ -37,7 +41,10 @@ export default function QrPaymentsPage() {
         customerName: customerName.trim() || undefined,
         customerEmail: email.trim() || undefined,
         customerPhone: phone.trim() || undefined,
-        productInfo: productInfo.trim() || 'Dynamic Gateway QR'
+        productInfo: productInfo.trim() || 'Dynamic Gateway QR',
+        masterTransactionId: gatewayData?.masterTransactionId || undefined,
+        idempotencyKey,
+        supersedePending: Boolean(gatewayData?.masterTransactionId),
       })
 
       if (!response?.paymentUrl) {

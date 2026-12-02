@@ -47,6 +47,9 @@ public class QrSimulatorService {
     private final SplitSessionRepository sessionRepository;
     private final PaymentRepository paymentRepository;
     private final PaymentSplitService paymentSplitService;
+    private final MasterTransactionRepository masterRepository;
+    private final MasterTransactionService masterTransactionService;
+    private final PaymentAttemptRepository attemptRepository;
 
     @Value("${app.simulator.enabled:false}")
     private boolean simulatorEnabled;
@@ -64,12 +67,18 @@ public class QrSimulatorService {
             PaymentSplitAllocationRepository allocationRepository,
             SplitSessionRepository sessionRepository,
             PaymentRepository paymentRepository,
-            PaymentSplitService paymentSplitService) {
+            PaymentSplitService paymentSplitService,
+            MasterTransactionRepository masterRepository,
+            MasterTransactionService masterTransactionService,
+            PaymentAttemptRepository attemptRepository) {
         this.splitRepository = splitRepository;
         this.allocationRepository = allocationRepository;
         this.sessionRepository = sessionRepository;
         this.paymentRepository = paymentRepository;
         this.paymentSplitService = paymentSplitService;
+        this.masterRepository = masterRepository;
+        this.masterTransactionService = masterTransactionService;
+        this.attemptRepository = attemptRepository;
     }
 
     /**
@@ -125,7 +134,15 @@ public class QrSimulatorService {
             // 1. Verify authorization using existing split access rules
             paymentSplitService.authorizeSplitAccess(splitId);
 
-            // 2. Lock 1: PaymentSplit first (Hierarchical top lock)
+            // 2. Canonical Lock 1: MasterTransaction first (creating if absent for legacy split)
+            MasterTransaction master = masterRepository.findBySplitIdForUpdate(splitId)
+                    .orElseGet(() -> {
+                        PaymentSplit preSplit = splitRepository.findById(splitId)
+                                .orElseThrow(() -> new IllegalArgumentException("Split not found: " + splitId));
+                        return masterTransactionService.ensureMasterForSplit(preSplit);
+                    });
+
+            // Lock 2: PaymentSplit
             PaymentSplit split = splitRepository.findByIdForUpdate(splitId)
                     .orElseThrow(() -> new IllegalArgumentException("Split not found: " + splitId));
 
@@ -190,7 +207,12 @@ public class QrSimulatorService {
             String transactionId = SIMULATOR_TXN_PREFIX + UUID.randomUUID();
             payment.setMerchantOrderRef(merchantOrderRef);
             payment.setTransactionId(transactionId);
+            payment.setGatewayProvider("QR_SIMULATOR");
+            payment.setPaymentMethod("QR_SIMULATOR");
             payment = paymentRepository.save(payment);
+
+            masterTransactionService.registerExistingPaymentAttempt(
+                    master, allocationId, payment, "QR_SIMULATOR", "QR_SIMULATOR", expiresAt);
 
             // 8. Link Payment to Allocation
             allocation.setPaymentId(payment.getId());
@@ -313,6 +335,9 @@ public class QrSimulatorService {
             if ("PENDING".equalsIgnoreCase(lockedPayment.getStatus())) {
                 lockedPayment.setStatus("TIMEOUT");
                 paymentRepository.save(lockedPayment);
+                masterTransactionService.syncAttemptAndMasterForPayment(
+                        previousPaymentId, "TIMEOUT", null, null, "QR_SIMULATOR",
+                        "Superseded by regenerated QR simulator attempt");
                 log.info("Finalized previous abandoned simulator payment attempt {} as TIMEOUT for allocation {}",
                         previousPaymentId, allocation.getId());
             }
@@ -425,24 +450,26 @@ public class QrSimulatorService {
         Long allocationId = parsed.allocationId();
 
         try {
-            // 2. Acquire locks in strict hierarchical canonical order:
-            // Lock 1: PaymentSplit
+            // 2. Acquire locks in strict canonical order:
+            // Lock 1: MasterTransaction -> Lock 2: PaymentSplit -> Lock 3: PaymentSplitAllocation
+            // -> Lock 4: SplitSession -> Lock 5: PaymentAttempt -> Lock 6: Payment
+            masterRepository.findBySplitIdForUpdate(splitId);
+
             PaymentSplit split = splitRepository.findByIdForUpdate(splitId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Split not found: " + splitId));
 
-            // Lock 2: PaymentSplitAllocation
             PaymentSplitAllocation allocation = allocationRepository.findByIdAndSplitIdForUpdate(allocationId, splitId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Allocation not found"));
 
-            // Lock 3: SplitSession
             SplitSession session = sessionRepository.findByQrTokenHashForUpdate(tokenHash)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Session lock failed"));
 
-            // Lock 4: Payment
             Long targetPaymentId = paymentId != null ? paymentId : allocation.getPaymentId();
             if (targetPaymentId == null) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "No active payment attempt linked to this allocation");
             }
+
+            attemptRepository.findByPaymentIdForUpdate(targetPaymentId);
 
             Payment payment = paymentRepository.findByIdForUpdate(targetPaymentId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment attempt not found: " + targetPaymentId));

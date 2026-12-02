@@ -9,7 +9,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -34,18 +33,27 @@ public class SabbPeGatewayPaymentService {
 
     private final PaymentRepository paymentRepository;
     private final PaymentSplitAllocationRepository allocationRepository;
-    private final PaymentSplitRepository splitRepository;
+    private final PaymentSplitService paymentSplitService;
     private final SabbPePaymentService sabbPePaymentService;
+    private final PaymentAttemptRepository attemptRepository;
+    private final MasterTransactionService masterTransactionService;
+    private final PaymentReceiptTokenService receiptTokenService;
 
     public SabbPeGatewayPaymentService(
             PaymentRepository paymentRepository,
             PaymentSplitAllocationRepository allocationRepository,
-            PaymentSplitRepository splitRepository,
-            SabbPePaymentService sabbPePaymentService) {
+            PaymentSplitService paymentSplitService,
+            SabbPePaymentService sabbPePaymentService,
+            PaymentAttemptRepository attemptRepository,
+            MasterTransactionService masterTransactionService,
+            PaymentReceiptTokenService receiptTokenService) {
         this.paymentRepository = paymentRepository;
         this.allocationRepository = allocationRepository;
-        this.splitRepository = splitRepository;
+        this.paymentSplitService = paymentSplitService;
         this.sabbPePaymentService = sabbPePaymentService;
+        this.attemptRepository = attemptRepository;
+        this.masterTransactionService = masterTransactionService;
+        this.receiptTokenService = receiptTokenService;
     }
 
     @Transactional
@@ -53,7 +61,6 @@ public class SabbPeGatewayPaymentService {
         if (request == null) {
             throw new IllegalArgumentException("Payment request cannot be null");
         }
-
         if (request.getAmount() == null || request.getAmount() <= 0) {
             throw new IllegalArgumentException("Amount must be greater than zero");
         }
@@ -63,14 +70,8 @@ public class SabbPeGatewayPaymentService {
         String customerPhone = resolveValue(request.getCustomerPhone(), defaultMerchantPhone, "9999999998");
         String productInfo = resolveValue(request.getProductInfo(), DEFAULT_PRODUCT_INFO, DEFAULT_PRODUCT_INFO);
 
-        String phoneDigits = customerPhone.replaceAll("\\D", "");
-        if (phoneDigits.length() == 12 && phoneDigits.startsWith("91")) {
-            phoneDigits = phoneDigits.substring(2);
-        } else if (phoneDigits.length() != 10) {
-            phoneDigits = "9999999998";
-        }
-
-        log.info("Initiating authentic SabbPe payment link for amount: {}", request.getAmount());
+        String phoneDigits = normalizePhone(customerPhone);
+        log.info("Initiating authentic SabbPe Gateway payment for amount: {}", request.getAmount());
 
         try {
             SabbPePaymentRequest pblRequest = new SabbPePaymentRequest();
@@ -79,40 +80,30 @@ public class SabbPeGatewayPaymentService {
             pblRequest.setEmail(customerEmail);
             pblRequest.setPhone(phoneDigits);
             pblRequest.setProductInfo(productInfo);
+            pblRequest.setMasterTransactionId(request.getMasterTransactionId());
+            pblRequest.setMasterRef(request.getMasterRef());
+            pblRequest.setOriginalOrderRef(request.getOriginalOrderRef());
+            pblRequest.setIdempotencyKey(request.getIdempotencyKey());
+            pblRequest.setOrganizationId(request.getOrganizationId());
+            pblRequest.setSupersedePending(request.getSupersedePending());
 
             Map<String, Object> pblResult = sabbPePaymentService.preparePayment(pblRequest);
-
             Long createdId = ((Number) pblResult.get("paymentId")).longValue();
-            Payment createdPayment = paymentRepository.findById(createdId)
+            Payment createdPayment = paymentRepository.findByIdForUpdate(createdId)
                     .orElseThrow(() -> new IllegalStateException("Payment not found after initiation"));
 
             createdPayment.setGatewayProvider(GATEWAY_PROVIDER_NAME);
+            createdPayment.setPaymentMethod("QR");
             paymentRepository.save(createdPayment);
 
-            String merchantOrderRef = createdPayment.getMerchantOrderRef();
-            String upiUri = String.format(
-                    Locale.US,
-                    "upi://pay?pa=sabbpeuat@fblpay&pn=SABBPE&mc=7322&tr=%s&am=%.2f&cu=INR&tn=%s",
-                    URLEncoder.encode(merchantOrderRef, StandardCharsets.UTF_8),
-                    createdPayment.getAmount(),
-                    URLEncoder.encode("SABBPE Payment", StandardCharsets.UTF_8)
-            );
+            PaymentAttempt attempt = attemptRepository.findByPaymentIdForUpdate(createdId).orElse(null);
+            if (attempt != null) {
+                attempt.setGatewayProvider(GATEWAY_PROVIDER_NAME);
+                attempt.setPaymentMethod("QR");
+                attemptRepository.save(attempt);
+            }
 
-            SabbPeGatewayPaymentResponse resp = new SabbPeGatewayPaymentResponse(
-                    createdPayment.getId(),
-                    createdPayment.getMerchantOrderRef(),
-                    createdPayment.getPaymentUrl(),
-                    createdPayment.getAmount(),
-                    createdPayment.getStatus(),
-                    createdPayment.getPblOrderRef()
-            );
-            resp.setUpiQrString(upiUri);
-            resp.setVpa("sabbpeuat@fblpay");
-            resp.setMcc("7322");
-
-            log.info("Successfully created authentic SabbPe payment #{} with URL: {}", createdPayment.getId(), createdPayment.getPaymentUrl());
-            return resp;
-
+            return buildGatewayResponse(createdPayment, attempt, pblResult);
         } catch (Exception ex) {
             log.error("Failed to generate authentic SabbPe payment: {}", ex.getMessage(), ex);
             throw new SabbPeIntegrationException("Failed to initiate SabbPe payment: " + ex.getMessage(), ex);
@@ -127,8 +118,11 @@ public class SabbPeGatewayPaymentService {
             throw new IllegalArgumentException("splitId and allocationId are required");
         }
 
-        PaymentSplitAllocation allocation = allocationRepository.findByIdAndSplitId(allocationId, splitId)
-                .orElseThrow(() -> new IllegalArgumentException("Allocation #" + allocationId + " not found for split #" + splitId));
+        paymentSplitService.authorizeSplitAccess(splitId);
+
+        PaymentSplitAllocation allocation = allocationRepository.findByIdAndSplitIdForUpdate(allocationId, splitId)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Allocation #" + allocationId + " not found for split #" + splitId));
 
         if ("SUCCESS".equalsIgnoreCase(allocation.getStatus())) {
             throw new IllegalStateException("Allocation #" + allocationId + " is already paid");
@@ -139,53 +133,98 @@ public class SabbPeGatewayPaymentService {
             if (existingPaymentOpt.isPresent()) {
                 Payment existingPayment = existingPaymentOpt.get();
                 if ("PENDING".equalsIgnoreCase(existingPayment.getStatus())
+                        && GATEWAY_PROVIDER_NAME.equalsIgnoreCase(existingPayment.getGatewayProvider())
                         && existingPayment.getPaymentUrl() != null
                         && !existingPayment.getPaymentUrl().trim().isEmpty()) {
-                    log.info("Reusing existing pending payment #{} for allocation #{}", existingPayment.getId(), allocationId);
-                    
-                    String merchantOrderRef = existingPayment.getMerchantOrderRef();
-                    String upiUri = String.format(
-                            Locale.US,
-                            "upi://pay?pa=sabbpeuat@fblpay&pn=SABBPE&mc=7322&tr=%s&am=%.2f&cu=INR&tn=%s",
-                            URLEncoder.encode(merchantOrderRef, StandardCharsets.UTF_8),
-                            existingPayment.getAmount(),
-                            URLEncoder.encode("SABBPE Payment", StandardCharsets.UTF_8)
-                    );
-
-                    SabbPeGatewayPaymentResponse resp = new SabbPeGatewayPaymentResponse(
-                            existingPayment.getId(),
-                            existingPayment.getMerchantOrderRef(),
-                            existingPayment.getPaymentUrl(),
-                            existingPayment.getAmount(),
-                            existingPayment.getStatus(),
-                            existingPayment.getTransactionId()
-                    );
-                    resp.setUpiQrString(upiUri);
-                    resp.setVpa("sabbpeuat@fblpay");
-                    resp.setMcc("7322");
-                    return resp;
+                    log.info("Reusing existing pending Gateway payment #{} for allocation #{}", existingPayment.getId(), allocationId);
+                    PaymentAttempt att = attemptRepository.findByPaymentId(existingPayment.getId()).orElse(null);
+                    return buildGatewayResponse(existingPayment, att, Map.of());
                 }
             }
         }
 
-        double amount = allocation.getAllocationAmount().doubleValue();
-        String customerName = allocation.getParticipantName();
-        String productInfo = "Split #" + splitId + " Allocation #" + allocationId + " - " + customerName;
+        String resolvedName = resolveValue(allocation.getParticipantName(), defaultMerchantName, "Participant");
+        String resolvedEmail = resolveValue(customerEmail, defaultMerchantEmail, "strangerock144@gmail.com");
+        String resolvedPhone = normalizePhone(resolveValue(customerPhone, defaultMerchantPhone, "9999999998"));
+        String productInfo = "Split " + splitId + " Allocation " + allocationId + " " + resolvedName;
 
-        SabbPeGatewayPaymentRequest request = new SabbPeGatewayPaymentRequest();
-        request.setAmount(amount);
-        request.setCustomerName(customerName);
-        request.setCustomerEmail(customerEmail);
-        request.setCustomerPhone(customerPhone);
-        request.setProductInfo(productInfo);
+        SabbPePaymentRequest pblRequest = new SabbPePaymentRequest();
+        pblRequest.setAmount(allocation.getAllocationAmount());
+        pblRequest.setCustomerName(resolvedName);
+        pblRequest.setEmail(resolvedEmail);
+        pblRequest.setPhone(resolvedPhone);
+        pblRequest.setProductInfo(productInfo);
+        pblRequest.setSplitId(splitId);
+        pblRequest.setAllocationId(allocationId);
 
-        SabbPeGatewayPaymentResponse response = initiateGatewayPayment(request);
+        Map<String, Object> pblResult = sabbPePaymentService.preparePayment(pblRequest);
+        Long createdId = ((Number) pblResult.get("paymentId")).longValue();
+        Payment createdPayment = paymentRepository.findByIdForUpdate(createdId)
+                .orElseThrow(() -> new IllegalStateException("Payment not found after allocation gateway initiation"));
 
-        allocation.setPaymentId(response.getPaymentId());
-        allocationRepository.save(allocation);
-        log.info("Linked payment #{} to allocation #{} for split #{}", response.getPaymentId(), allocationId, splitId);
+        createdPayment.setGatewayProvider(GATEWAY_PROVIDER_NAME);
+        createdPayment.setPaymentMethod("QR");
+        paymentRepository.save(createdPayment);
 
-        return response;
+        PaymentAttempt attempt = attemptRepository.findByPaymentIdForUpdate(createdId).orElse(null);
+        if (attempt != null) {
+            attempt.setGatewayProvider(GATEWAY_PROVIDER_NAME);
+            attempt.setPaymentMethod("QR");
+            attemptRepository.save(attempt);
+        }
+
+        return buildGatewayResponse(createdPayment, attempt, pblResult);
+    }
+
+    private SabbPeGatewayPaymentResponse buildGatewayResponse(
+            Payment payment,
+            PaymentAttempt attempt,
+            Map<String, Object> extra) {
+        String merchantOrderRef = payment.getMerchantOrderRef();
+        String upiUri = String.format(
+                Locale.US,
+                "upi://pay?pa=sabbpeuat@fblpay&pn=SABBPE&mc=7322&tr=%s&am=%.2f&cu=INR&tn=%s",
+                URLEncoder.encode(merchantOrderRef != null ? merchantOrderRef : "", StandardCharsets.UTF_8),
+                payment.getAmount(),
+                URLEncoder.encode("SABBPE Payment", StandardCharsets.UTF_8)
+        );
+
+        SabbPeGatewayPaymentResponse resp = new SabbPeGatewayPaymentResponse(
+                payment.getId(),
+                payment.getMerchantOrderRef(),
+                payment.getPaymentUrl(),
+                payment.getAmount(),
+                payment.getStatus(),
+                payment.getPblOrderRef()
+        );
+        resp.setUpiQrString(upiUri);
+        resp.setVpa("sabbpeuat@fblpay");
+        resp.setMcc("7322");
+
+        if (attempt != null) {
+            resp.setMasterTransactionId(attempt.getMasterTransactionId());
+            resp.setAttemptNumber(attempt.getAttemptNumber());
+        } else if (extra.get("masterTransactionId") instanceof Number n) {
+            resp.setMasterTransactionId(n.longValue());
+        }
+        if (extra.get("masterRef") instanceof String mr) {
+            resp.setMasterRef(mr);
+        }
+        if (receiptTokenService != null) {
+            resp.setReceiptToken(receiptTokenService.generateReceiptToken(payment));
+        }
+        return resp;
+    }
+
+    private String normalizePhone(String customerPhone) {
+        String phoneDigits = customerPhone.replaceAll("\\D", "");
+        if (phoneDigits.length() == 12 && phoneDigits.startsWith("91")) {
+            return phoneDigits.substring(2);
+        }
+        if (phoneDigits.length() != 10) {
+            return "9999999998";
+        }
+        return phoneDigits;
     }
 
     private String resolveValue(String primary, String secondary, String fallback) {

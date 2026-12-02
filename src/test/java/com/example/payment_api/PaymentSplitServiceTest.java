@@ -35,6 +35,12 @@ class PaymentSplitServiceTest {
     @Mock
     private CurrentUserService currentUserService;
 
+    @Mock
+    private MasterTransactionService masterTransactionService;
+
+    @Mock
+    private PaymentReceiptTokenService receiptTokenService;
+
     @InjectMocks
     private PaymentSplitService paymentSplitService;
 

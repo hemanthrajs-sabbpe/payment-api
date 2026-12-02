@@ -51,6 +51,9 @@ public class SabbPePaymentService {
     private String initiatePath;
 
     private final PaymentReceiptTokenService receiptTokenService;
+    private final MasterTransactionService masterTransactionService;
+    private final PaymentAttemptRepository attemptRepository;
+    private final TransactionLockCoordinator lockCoordinator;
 
     public SabbPePaymentService(
             PaymentRepository paymentRepository,
@@ -59,6 +62,9 @@ public class SabbPePaymentService {
             SabbPeStatusService sabbPeStatusService,
             ObjectProvider<JavaMailSender> mailSenderProvider,
             PaymentReceiptTokenService receiptTokenService,
+            MasterTransactionService masterTransactionService,
+            PaymentAttemptRepository attemptRepository,
+            TransactionLockCoordinator lockCoordinator,
             @Value("${otp.mail.from:}") String mailFrom) {
 
         this.paymentRepository = paymentRepository;
@@ -67,6 +73,9 @@ public class SabbPePaymentService {
         this.sabbPeStatusService = sabbPeStatusService;
         this.mailSenderProvider = mailSenderProvider;
         this.receiptTokenService = receiptTokenService;
+        this.masterTransactionService = masterTransactionService;
+        this.attemptRepository = attemptRepository;
+        this.lockCoordinator = lockCoordinator;
         this.mailFrom = mailFrom;
     }
 
@@ -109,6 +118,7 @@ public class SabbPePaymentService {
                             + "for a split payment.");
         }
 
+        PaymentSplit split = null;
         PaymentSplitAllocation allocation = null;
 
         if (isSplitPayment) {
@@ -118,8 +128,7 @@ public class SabbPePaymentService {
             // invokes preparePayment without performing its own access check.
             paymentSplitService.authorizeSplitAccess(splitId);
 
-            PaymentSplit split =
-                    paymentSplitService.getSplitByIdForCurrentUser(splitId);
+            split = paymentSplitService.getSplitByIdForCurrentUser(splitId);
 
             allocation = paymentSplitService
                     .getAllocationsForCurrentUser(splitId)
@@ -188,11 +197,9 @@ public class SabbPePaymentService {
                             "The existing payment is REFUNDED. Replacement is blocked.");
                 }
 
-                // If previous payment was not a PBL payment (e.g. dynamic gateway QR), or lacks PBL references,
-                // do not call SabbPe PBL status service; allow creating a fresh PBL link.
-                if (isBlank(previousPayment.getPblOrderRef())
-                        || !"SABBPE_PBL".equalsIgnoreCase(previousPayment.getGatewayProvider())) {
-                    log.info("Previous payment #{} on allocation #{} is not a PBL payment (provider={}). Proceeding to create fresh PBL link.",
+                // Verify existing PBL status whenever pblOrderRef is present (covers both SABBPE_PBL and SABBPE_GATEWAY).
+                if (isBlank(previousPayment.getPblOrderRef())) {
+                    log.info("Previous payment #{} on allocation #{} lacks pblOrderRef (provider={}). Proceeding to create fresh PBL link.",
                             previousPayment.getId(), allocationId, previousPayment.getGatewayProvider());
                 } else {
                     SabbPeStatusService.SabbPePaymentStatusResponse previousGateway =
@@ -293,6 +300,67 @@ public class SabbPePaymentService {
             }
         }
 
+        // Resolve or create unified MasterTransaction (1 bill = 1 master transaction)
+        MasterTransaction master = null;
+        if (masterTransactionService != null) {
+            if (isSplitPayment) {
+                master = masterTransactionService.ensureMasterForSplit(split);
+            } else {
+                master = resolveOrCreateStandaloneMaster(request);
+                if (request.getAmount().setScale(2, RoundingMode.HALF_UP)
+                        .compareTo(master.getBillAmount().setScale(2, RoundingMode.HALF_UP)) != 0) {
+                    throw new IllegalArgumentException(
+                            "Payment amount " + request.getAmount()
+                                    + " does not match master bill amount " + master.getBillAmount());
+                }
+                // Check prior pending PBL status before creating a replacement attempt on standalone regenerate
+                List<PaymentAttempt> priorOpen = attemptRepository.findByMasterTransactionIdAndStatusIn(
+                        master.getId(), List.of("PENDING"));
+                for (PaymentAttempt openAtt : priorOpen) {
+                    Payment prevPay = paymentRepository.findById(openAtt.getPaymentId()).orElse(null);
+                    if (prevPay != null && !isBlank(prevPay.getPblOrderRef())) {
+                        SabbPeStatusService.SabbPePaymentStatusResponse prevGw =
+                                sabbPeStatusService.getVerifiedPaymentStatus(prevPay);
+                        if (prevGw != null && !isBlank(prevGw.paymentStatus())) {
+                            String vst = prevGw.paymentStatus().trim().toUpperCase(Locale.ROOT);
+                            if ("SUCCESS".equals(vst)) {
+                                prevPay.setStatus("SUCCESS");
+                                if (!isBlank(prevGw.masterTransactionId())) {
+                                    prevPay.setTransactionId(prevGw.masterTransactionId().trim());
+                                }
+                                paymentRepository.save(prevPay);
+                                masterTransactionService.syncAttemptAndMasterForPayment(
+                                        prevPay.getId(), "SUCCESS", prevPay.getTransactionId(),
+                                        prevGw.masterTransactionId(), "PBL", null);
+                                return existingPaymentResponse(prevPay, null, null, "SUCCESS",
+                                        prevGw.linkStatus(),
+                                        "SabbPe confirms the existing payment is successful. No replacement link was created.");
+                            }
+                            if ("REFUNDED".equals(vst)) {
+                                masterTransactionService.applyVerifiedRefund(
+                                        prevPay.getId(), prevGw.masterTransactionId(),
+                                        BigDecimal.valueOf(prevPay.getAmount()), "SABBPE_STATUS_CHECK");
+                                return existingPaymentResponse(prevPay, null, null, "REFUNDED",
+                                        prevGw.linkStatus(),
+                                        "SabbPe reports the existing payment as REFUNDED. Replacement is blocked.");
+                            }
+                            if ("PENDING".equals(vst) && !Boolean.TRUE.equals(request.getSupersedePending())) {
+                                return existingPaymentResponse(prevPay, null, null, "PENDING",
+                                        prevGw.linkStatus(),
+                                        "An active PENDING SabbPe payment already exists for this master bill.");
+                            }
+                            if (List.of("FAILED", "CANCELLED", "TIMEOUT").contains(vst)) {
+                                prevPay.setStatus(vst);
+                                paymentRepository.save(prevPay);
+                                masterTransactionService.syncAttemptAndMasterForPayment(
+                                        prevPay.getId(), vst, null, null, null, "Verified " + vst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         String merchantOrderRef = "SABBPE-"
                 + UUID.randomUUID()
                 .toString()
@@ -300,15 +368,37 @@ public class SabbPePaymentService {
                 .substring(0, 16)
                 .toUpperCase();
 
-        Payment payment = new Payment(
-                request.getCustomerName(),
-                request.getAmount().doubleValue(),
-                "PENDING"
-        );
-
-        payment.setMerchantOrderRef(merchantOrderRef);
-        payment.setGatewayProvider("SABBPE_PBL");
-        payment = paymentRepository.save(payment);
+        Payment payment;
+        PaymentAttempt reservedAttempt = null;
+        if (master != null) {
+            boolean supersedePrior = isSplitPayment || Boolean.TRUE.equals(request.getSupersedePending())
+                    || request.getPreviousPaymentId() != null;
+            MasterTransactionService.AttemptReservation reservation = masterTransactionService.reserveAttempt(
+                    master.getId(),
+                    allocationId,
+                    "SABBPE_PBL",
+                    "PBL",
+                    request.getAmount(),
+                    request.getCustomerName(),
+                    merchantOrderRef,
+                    null,
+                    false,
+                    supersedePrior,
+                    null
+            );
+            payment = reservation.payment();
+            reservedAttempt = reservation.attempt();
+        } else {
+            payment = new Payment(
+                    request.getCustomerName(),
+                    request.getAmount().doubleValue(),
+                    "PENDING"
+            );
+            payment.setMerchantOrderRef(merchantOrderRef);
+            payment.setGatewayProvider("SABBPE_PBL");
+            payment.setPaymentMethod("PBL");
+            payment = paymentRepository.save(payment);
+        }
 
         try {
 
@@ -426,6 +516,15 @@ public class SabbPePaymentService {
             payment.setStatus("PENDING");
 
             payment = paymentRepository.save(payment);
+
+            if (masterTransactionService != null) {
+                masterTransactionService.markAttemptPending(
+                        payment.getId(),
+                        result.pblOrderRef(),
+                        payment.getPaymentUrl(),
+                        result.pblOrderRef()
+                );
+            }
 
             // Step 6b: Deliver local payment link notification email if SMTP sender is available.
             // As per official SabbPe PBL specification, the customer checkout link is delivered by SabbPe
@@ -547,6 +646,13 @@ public class SabbPePaymentService {
                 apiResponse.put("splitId", splitId);
                 apiResponse.put("allocationId", allocationId);
             }
+            if (master != null) {
+                apiResponse.put("masterTransactionId", master.getId());
+                apiResponse.put("masterRef", master.getMasterRef());
+            }
+            if (reservedAttempt != null) {
+                apiResponse.put("attemptNumber", reservedAttempt.getAttemptNumber());
+            }
 
             return apiResponse;
 
@@ -560,8 +666,13 @@ public class SabbPePaymentService {
                     safeProviderDiagnostic(ex.getResponseBodyAsString())
             );
 
-            payment.setStatus("INITIATION_FAILED");
-            paymentRepository.save(payment);
+            if (masterTransactionService != null) {
+                masterTransactionService.markAttemptInitiationFailed(
+                        payment.getId(), "SabbPe HTTP " + ex.getStatusCode().value());
+            } else {
+                payment.setStatus("INITIATION_FAILED");
+                paymentRepository.save(payment);
+            }
 
             throw new SabbPeIntegrationException(
                     "SabbPe returned HTTP "
@@ -576,7 +687,9 @@ public class SabbPePaymentService {
              * Do not delete the payment record.
              * Preserve the failure status for troubleshooting.
              */
-            if (!"SUCCESS".equalsIgnoreCase(payment.getStatus())) {
+            if (masterTransactionService != null) {
+                masterTransactionService.markAttemptInitiationFailed(payment.getId(), ex.getMessage());
+            } else if (!"SUCCESS".equalsIgnoreCase(payment.getStatus())) {
                 // The provider may already have created a link before a later
                 // local step failed. Do not label that existing link as failed.
                 payment.setStatus(isBlank(payment.getPblOrderRef())
@@ -587,6 +700,39 @@ public class SabbPePaymentService {
 
             throw ex;
         }
+    }
+
+    private MasterTransaction resolveOrCreateStandaloneMaster(SabbPePaymentRequest request) {
+        if (request.getMasterTransactionId() != null) {
+            MasterTransaction m = masterTransactionService.resolveMasterByIdOrRef(
+                    String.valueOf(request.getMasterTransactionId()));
+            masterTransactionService.authorizeMasterAccess(m);
+            return m;
+        }
+        if (!isBlank(request.getMasterRef())) {
+            MasterTransaction m = masterTransactionService.resolveMasterByIdOrRef(request.getMasterRef());
+            masterTransactionService.authorizeMasterAccess(m);
+            return m;
+        }
+        if (request.getPreviousPaymentId() != null) {
+            Payment prev = paymentRepository.findById(request.getPreviousPaymentId())
+                    .orElseThrow(() -> new PaymentNotFoundException(request.getPreviousPaymentId()));
+            masterTransactionService.authorizePaymentAccess(prev);
+            PaymentAttempt prevAtt = attemptRepository.findByPaymentId(prev.getId())
+                    .orElseThrow(() -> new IllegalStateException("Previous payment has no master transaction."));
+            return masterTransactionService.resolveMasterByIdOrRef(String.valueOf(prevAtt.getMasterTransactionId()));
+        }
+        return masterTransactionService.createOrGetStandaloneMaster(
+                request.getAmount(),
+                "INR",
+                request.getOriginalOrderRef(),
+                request.getIdempotencyKey(),
+                request.getOrganizationId(),
+                null,
+                request.getCustomerName(),
+                request.getEmail(),
+                request.getPhone()
+        ).master();
     }
 
     private Map<String, Object> existingPaymentResponse(

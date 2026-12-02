@@ -11,6 +11,10 @@ public class SabbPeGatewayPaymentResponse {
     private String upiQrString;
     private String vpa;
     private String mcc;
+    private Long masterTransactionId;
+    private String masterRef;
+    private Integer attemptNumber;
+    private String receiptToken;
 
     public SabbPeGatewayPaymentResponse() {
     }
@@ -96,4 +100,13 @@ public class SabbPeGatewayPaymentResponse {
     public void setMcc(String mcc) {
         this.mcc = mcc;
     }
+
+    public Long getMasterTransactionId() { return masterTransactionId; }
+    public void setMasterTransactionId(Long masterTransactionId) { this.masterTransactionId = masterTransactionId; }
+    public String getMasterRef() { return masterRef; }
+    public void setMasterRef(String masterRef) { this.masterRef = masterRef; }
+    public Integer getAttemptNumber() { return attemptNumber; }
+    public void setAttemptNumber(Integer attemptNumber) { this.attemptNumber = attemptNumber; }
+    public String getReceiptToken() { return receiptToken; }
+    public void setReceiptToken(String receiptToken) { this.receiptToken = receiptToken; }
 }

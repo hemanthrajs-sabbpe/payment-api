@@ -15,6 +15,9 @@ public class PaymentResponse {
     private String gatewayProvider;
     private String masterTransactionId;
     private String receiptToken;
+    private Long internalMasterId;
+    private String masterRef;
+    private Integer attemptNumber;
 
     public PaymentResponse() {
     }
@@ -123,4 +126,11 @@ public class PaymentResponse {
     public void setReceiptToken(String receiptToken) {
         this.receiptToken = receiptToken;
     }
+
+    public Long getInternalMasterId() { return internalMasterId; }
+    public void setInternalMasterId(Long internalMasterId) { this.internalMasterId = internalMasterId; }
+    public String getMasterRef() { return masterRef; }
+    public void setMasterRef(String masterRef) { this.masterRef = masterRef; }
+    public Integer getAttemptNumber() { return attemptNumber; }
+    public void setAttemptNumber(Integer attemptNumber) { this.attemptNumber = attemptNumber; }
 }

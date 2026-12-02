@@ -37,6 +37,8 @@ public class PaymentSplitService {
     private final EasebuzzEmailService easebuzzEmailService;
     private final ObjectProvider<JavaMailSender> mailSenderProvider;
     private final Executor paymentEmailExecutor;
+    private final MasterTransactionService masterTransactionService;
+    private final PaymentReceiptTokenService receiptTokenService;
 
     @Value("${easebuzz.success-url:http://localhost:8080/api/payments/easebuzz/response}")
     private String easebuzzSuccessUrl;
@@ -58,7 +60,9 @@ public class PaymentSplitService {
             EasebuzzService easebuzzService,
             EasebuzzEmailService easebuzzEmailService,
             ObjectProvider<JavaMailSender> mailSenderProvider,
-            @Qualifier("paymentEmailExecutor") Executor paymentEmailExecutor) {
+            @Qualifier("paymentEmailExecutor") Executor paymentEmailExecutor,
+            MasterTransactionService masterTransactionService,
+            PaymentReceiptTokenService receiptTokenService) {
         this.splitRepository = splitRepository;
         this.allocationRepository = allocationRepository;
         this.paymentRepository = paymentRepository;
@@ -70,6 +74,8 @@ public class PaymentSplitService {
         this.easebuzzEmailService = easebuzzEmailService;
         this.mailSenderProvider = mailSenderProvider;
         this.paymentEmailExecutor = paymentEmailExecutor;
+        this.masterTransactionService = masterTransactionService;
+        this.receiptTokenService = receiptTokenService;
     }
 
     /**
@@ -244,6 +250,10 @@ public class PaymentSplitService {
 
             allocationRepository.save(merchant);
             allocationRepository.save(platform);
+        }
+
+        if (masterTransactionService != null) {
+            masterTransactionService.ensureMasterForSplit(savedSplit);
         }
 
         return savedSplit;
@@ -726,12 +736,37 @@ public List<PaymentSplit> getAllSplits() {
         List<PaymentSplitAllocation> allocations =
                 allocationRepository.findBySplitId(splitId);
 
+        BigDecimal sumAllocated = allocations.stream()
+                .map(item -> item.getAllocationAmount() != null ? item.getAllocationAmount() : BigDecimal.ZERO)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal sumPaid = allocations.stream()
+                .filter(item -> "SUCCESS".equalsIgnoreCase(item.getStatus()))
+                .map(item -> item.getPaidAmount() != null ? item.getPaidAmount() : BigDecimal.ZERO)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal splitTotal = split.getTotalAmount() != null
+                ? split.getTotalAmount().setScale(2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
         boolean allPaid = !allocations.isEmpty()
-                && allocations.stream().allMatch(
-                        item -> "SUCCESS".equalsIgnoreCase(item.getStatus()));
+                && allocations.stream().allMatch(item -> "SUCCESS".equalsIgnoreCase(item.getStatus()))
+                && sumAllocated.compareTo(splitTotal) == 0
+                && sumPaid.compareTo(splitTotal) == 0;
 
         split.setStatus(allPaid ? "PAID" : "CREATED");
         splitRepository.save(split);
+
+        if (masterTransactionService != null) {
+            masterTransactionService.syncAttemptAndMasterForPayment(
+                    payment.getId(),
+                    "SUCCESS",
+                    payment.getTransactionId(),
+                    payment.getMasterTransactionId(),
+                    payment.getPaymentMethod(),
+                    null
+            );
+        }
 
         return allocation;
     }
@@ -779,7 +814,20 @@ public List<PaymentSplit> getAllSplits() {
         allocation.setStatus(failureStatus.trim().toUpperCase(Locale.ROOT));
         allocation.setPaidAmount(BigDecimal.ZERO);
 
-        return allocationRepository.save(allocation);
+        PaymentSplitAllocation savedAlloc = allocationRepository.save(allocation);
+
+        if (masterTransactionService != null) {
+            masterTransactionService.syncAttemptAndMasterForPayment(
+                    paymentId,
+                    savedAlloc.getStatus(),
+                    null,
+                    null,
+                    null,
+                    "Allocation payment " + savedAlloc.getStatus()
+            );
+        }
+
+        return savedAlloc;
     }
 
     // Combined master-bill and allocations creation for the simplified API.
@@ -1008,16 +1056,65 @@ public List<PaymentSplit> getAllSplits() {
         String productInfo = "Split " + splitId + " Alloc " + allocationId + " " + customerName;
 
         String transactionId = "TXN-SPLIT-" + splitId + "-" + allocationId + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String uniqueSuffix = UUID.randomUUID().toString().replace("-", "").substring(0, 6).toUpperCase(Locale.ROOT);
+        String merchantOrderRef = "SPLIT-" + splitId + "-ALLOC-" + allocationId + "-" + uniqueSuffix;
 
-        Payment payment = new Payment(
-                customerName,
-                amount.doubleValue(),
-                "PENDING"
-        );
-        payment.setTransactionId(transactionId);
-        payment.setMerchantOrderRef("SPLIT-" + splitId + "-ALLOC-" + allocationId);
-        payment.setGatewayProvider("EASEBUZZ");
-        payment = paymentRepository.save(payment);
+        MasterTransaction master = masterTransactionService != null
+                ? masterTransactionService.ensureMasterForSplit(split)
+                : null;
+
+        Payment payment;
+        PaymentAttempt registeredAttempt = null;
+        if (master != null) {
+            MasterTransactionService.AttemptReservation reservation = masterTransactionService.reserveAttempt(
+                    master.getId(),
+                    allocationId,
+                    "EASEBUZZ",
+                    "EASEBUZZ",
+                    amount,
+                    customerName,
+                    merchantOrderRef,
+                    transactionId,
+                    true,
+                    true,
+                    null
+            );
+            if (reservation.reused()) {
+                Payment reused = reservation.payment();
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("splitId", splitId);
+                res.put("allocationId", allocationId);
+                res.put("paymentId", reused.getId());
+                res.put("transactionId", reused.getTransactionId());
+                res.put("amount", allocation.getAllocationAmount());
+                res.put("status", "PENDING");
+                res.put("checkoutUrl", reused.getPaymentUrl());
+                res.put("paymentUrl", reused.getPaymentUrl());
+                res.put("masterTransactionId", master.getId());
+                res.put("masterRef", master.getMasterRef());
+                res.put("attemptNumber", reservation.attempt().getAttemptNumber());
+                if (receiptTokenService != null) {
+                    res.put("receiptToken", receiptTokenService.generateReceiptToken(reused));
+                }
+                res.put("emailDispatchStatus", "NOT_REQUESTED");
+                res.put("message", "Existing active Easebuzz checkout link reused.");
+                return res;
+            }
+            payment = reservation.payment();
+            registeredAttempt = reservation.attempt();
+            // Align merchantOrderRef deterministically with attemptNumber when reserved
+            String numberedRef = "SPLIT-" + splitId + "-ALLOC-" + allocationId + "-ATT-" + registeredAttempt.getAttemptNumber();
+            payment.setMerchantOrderRef(numberedRef);
+            payment = paymentRepository.save(payment);
+            registeredAttempt.setMerchantOrderRef(numberedRef);
+        } else {
+            payment = new Payment(customerName, amount.doubleValue(), "PENDING");
+            payment.setTransactionId(transactionId);
+            payment.setMerchantOrderRef(merchantOrderRef);
+            payment.setGatewayProvider("EASEBUZZ");
+            payment.setPaymentMethod("EASEBUZZ");
+            payment = paymentRepository.save(payment);
+        }
 
         try {
             String checkoutUrl = easebuzzService.initiatePayment(
@@ -1032,12 +1129,19 @@ public List<PaymentSplit> getAllSplits() {
             );
 
             payment.setPaymentUrl(checkoutUrl);
-            paymentRepository.save(payment);
+            payment = paymentRepository.save(payment);
+
+            if (masterTransactionService != null) {
+                masterTransactionService.markAttemptPending(payment.getId(), null, checkoutUrl, transactionId);
+            }
 
             // Link this payment to the allocation
             allocation.setPaymentId(payment.getId());
             allocation.setStatus("PENDING");
             allocationRepository.save(allocation);
+
+            String receiptToken = receiptTokenService != null ? receiptTokenService.generateReceiptToken(payment) : null;
+            String tokenQuery = (receiptToken != null && !receiptToken.isBlank()) ? ("?token=" + receiptToken) : "";
 
             // Lifecycle-based email dispatch
             String emailDispatchStatus = "NOT_REQUESTED";
@@ -1050,7 +1154,7 @@ public List<PaymentSplit> getAllSplits() {
                     final BigDecimal emailAmount = amount;
                     final String txnId = transactionId;
                     final String pUrl = checkoutUrl;
-                    final String trackingUrl = frontendUrl.replaceAll("/+$", "") + "/payment-result/" + payment.getId();
+                    final String trackingUrl = frontendUrl.replaceAll("/+$", "") + "/payment-result/" + payment.getId() + tokenQuery;
 
                     try {
                         CompletableFuture.runAsync(() -> {
@@ -1069,18 +1173,33 @@ public List<PaymentSplit> getAllSplits() {
             response.put("allocationId", allocationId);
             response.put("paymentId", payment.getId());
             response.put("transactionId", transactionId);
+            response.put("merchantOrderRef", payment.getMerchantOrderRef());
             response.put("amount", amount);
             response.put("status", "PENDING");
             response.put("checkoutUrl", checkoutUrl);
             response.put("paymentUrl", checkoutUrl);
+            if (master != null) {
+                response.put("masterTransactionId", master.getId());
+                response.put("masterRef", master.getMasterRef());
+            }
+            if (registeredAttempt != null) {
+                response.put("attemptNumber", registeredAttempt.getAttemptNumber());
+            }
+            if (receiptToken != null) {
+                response.put("receiptToken", receiptToken);
+            }
             response.put("emailDispatchStatus", emailDispatchStatus);
             response.put("message", "Easebuzz hosted checkout link initiated for allocation #" + allocationId);
 
             return response;
 
         } catch (RuntimeException ex) {
-            payment.setStatus("INITIATION_FAILED");
-            paymentRepository.save(payment);
+            if (masterTransactionService != null) {
+                masterTransactionService.markAttemptInitiationFailed(payment.getId(), ex.getMessage());
+            } else {
+                payment.setStatus("INITIATION_FAILED");
+                paymentRepository.save(payment);
+            }
             throw ex;
         }
     }

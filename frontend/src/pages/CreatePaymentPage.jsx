@@ -4,6 +4,7 @@ import { QRCodeSVG } from 'qrcode.react'
 import {
   createSabbPeGatewayPayment,
   createSabbPePayment,
+  regenerateSabbPePayment,
   initiateEasebuzzPayment,
   regenerateEasebuzzPayment,
   getPaymentById,
@@ -36,6 +37,25 @@ export default function CreatePaymentPage() {
   const [copied, setCopied] = useState(false)
   const [statusLoading, setStatusLoading] = useState(false)
   const [regenerating, setRegenerating] = useState(false)
+  const [billSession, setBillSession] = useState(() => ({
+    masterTransactionId: null,
+    masterRef: null,
+    idempotencyKey: (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `bill-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  }))
+
+  const startNewBill = () => {
+    setBillSession({
+      masterTransactionId: null,
+      masterRef: null,
+      idempotencyKey: (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `bill-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    })
+    setResultData(null)
+    setMessage('')
+  }
 
   const defaultDeeplink = `upi://mandate?amrule=MAX&tn=SABBPE%20Mandate&validityend=13102027&mode=04&mn=SABBPE%20Mandate&cu=INR&pn=SABBPE&purpose=14&fam=1.00&tid=FJJ11b9417b3f6341a4952b7b3001907ab9&pa=sabbpeuat@fblpay&am=${amount || '10.00'}&validitystart=14102026&recur=ASPRESENTED&tr=FGPd268ace036ae40dfb214c5b34a87f8c7&mc=7322&txnType=CREATE&orgid=000000&rev=N`
 
@@ -99,7 +119,18 @@ export default function CreatePaymentPage() {
           productInfo: trimmedDescription || 'Pay by Link',
           email: trimmedEmail,
           phone: digits.length === 12 ? digits.slice(2) : digits,
+          masterTransactionId: billSession.masterTransactionId || undefined,
+          idempotencyKey: billSession.idempotencyKey,
+          supersedePending: Boolean(billSession.masterTransactionId),
         })
+
+        if (res?.masterTransactionId) {
+          setBillSession((prev) => ({
+            ...prev,
+            masterTransactionId: res.masterTransactionId,
+            masterRef: res.masterRef || prev.masterRef
+          }))
+        }
 
         const pUrl = res?.checkoutUrl || res?.paymentUrl || res?.url || res?.link
         const linkStat = res?.linkStatus || 'PENDING'
@@ -121,6 +152,10 @@ export default function CreatePaymentPage() {
           paymentId: res?.paymentId || res?.id,
           merchantOrderRef: res?.merchantOrderRef,
           pblOrderRef: res?.pblOrderRef,
+          masterTransactionId: res?.masterTransactionId || billSession.masterTransactionId,
+          masterRef: res?.masterRef || billSession.masterRef,
+          attemptNumber: res?.attemptNumber,
+          receiptToken: res?.receiptToken,
           amount: paymentAmount,
           customerEmail: trimmedEmail,
           status: res?.paymentStatus || 'PENDING',
@@ -139,7 +174,18 @@ export default function CreatePaymentPage() {
           phone: trimmedPhone,
           amount: paymentAmount,
           productinfo: trimmedDescription || 'Easebuzz Payment',
+          masterTransactionId: billSession.masterTransactionId || undefined,
+          idempotencyKey: billSession.idempotencyKey,
+          supersedePending: Boolean(billSession.masterTransactionId),
         })
+
+        if (res?.masterTransactionId) {
+          setBillSession((prev) => ({
+            ...prev,
+            masterTransactionId: res.masterTransactionId,
+            masterRef: res.masterRef || prev.masterRef
+          }))
+        }
 
         if (!res?.checkoutUrl) throw new Error('Easebuzz did not return a valid checkout URL.')
 
@@ -150,6 +196,10 @@ export default function CreatePaymentPage() {
           paymentUrl: res.checkoutUrl,
           paymentId: res.paymentId,
           merchantOrderRef: res.transactionId,
+          masterTransactionId: res.masterTransactionId || billSession.masterTransactionId,
+          masterRef: res.masterRef || billSession.masterRef,
+          attemptNumber: res.attemptNumber,
+          receiptToken: res.receiptToken,
           status: res.status || 'PENDING',
           amount: paymentAmount,
           emailDispatchStatus: res.emailDispatchStatus || 'NOT_REQUESTED',
@@ -210,6 +260,41 @@ export default function CreatePaymentPage() {
       const trimmedEmail = email.trim()
       const trimmedPhone = phone.trim()
       const paymentAmount = Number(amount)
+      const digits = trimmedPhone.replace(/\D/g, '')
+
+      if (method === 'pbl') {
+        const res = await regenerateSabbPePayment({
+          customerName: trimmedName || 'Customer',
+          amount: paymentAmount,
+          productInfo: description.trim() || 'Pay by Link',
+          email: trimmedEmail,
+          phone: digits.length === 12 ? digits.slice(2) : digits,
+          masterTransactionId: resultData.masterTransactionId || billSession.masterTransactionId || undefined,
+          previousPaymentId: resultData.paymentId,
+          supersedePending: true,
+        })
+        const pUrl = res?.checkoutUrl || res?.paymentUrl
+        setResultData({
+          type: 'pbl',
+          title: 'SabbPe Pay by Link (Retry Attempt)',
+          paymentUrl: pUrl || '',
+          qrValue: pUrl || '',
+          paymentId: res?.paymentId,
+          merchantOrderRef: res?.merchantOrderRef,
+          pblOrderRef: res?.pblOrderRef,
+          masterTransactionId: res?.masterTransactionId || resultData.masterTransactionId,
+          masterRef: res?.masterRef || resultData.masterRef,
+          attemptNumber: res?.attemptNumber,
+          receiptToken: res?.receiptToken,
+          amount: paymentAmount,
+          customerEmail: trimmedEmail,
+          status: res?.paymentStatus || 'PENDING',
+          linkStatus: res?.linkStatus || 'PENDING',
+          note: `Fresh PBL attempt #${res?.attemptNumber || ''} created on master ${res?.masterRef || ''}.`
+        })
+        setMessage(`Fresh PBL attempt created (#${res?.paymentId}).`)
+        return
+      }
 
       const res = await regenerateEasebuzzPayment(resultData.paymentId, {
         firstname: trimmedName || 'Customer',
@@ -217,6 +302,8 @@ export default function CreatePaymentPage() {
         phone: trimmedPhone,
         amount: paymentAmount,
         productinfo: description.trim() || 'Easebuzz Payment',
+        masterTransactionId: resultData.masterTransactionId || billSession.masterTransactionId || undefined,
+        supersedePending: true,
       })
 
       if (!res?.checkoutUrl) throw new Error('Regeneration did not return a valid checkout URL.')
@@ -228,10 +315,14 @@ export default function CreatePaymentPage() {
         paymentUrl: res.checkoutUrl,
         paymentId: res.paymentId,
         merchantOrderRef: res.transactionId,
+        masterTransactionId: res.masterTransactionId || resultData.masterTransactionId,
+        masterRef: res.masterRef || resultData.masterRef,
+        attemptNumber: res.attemptNumber,
+        receiptToken: res.receiptToken,
         status: res.status || 'PENDING',
         amount: paymentAmount,
         emailDispatchStatus: res.emailDispatchStatus || 'NOT_REQUESTED',
-        note: `Fresh checkout session #${res.paymentId} generated after verified previous attempt failure.`
+        note: `Fresh checkout session #${res.paymentId} (Attempt #${res.attemptNumber || ''}) generated on same master bill.`
       })
       setMessage(`Fresh checkout session created successfully (#${res.paymentId}).`)
     } catch (err) {
@@ -466,23 +557,28 @@ export default function CreatePaymentPage() {
                   <button
                     type="button"
                     className={resultData.status === 'SUCCESS' ? 'btn-success' : 'btn-secondary'}
-                    onClick={() => navigate(`/receipt/${resultData.paymentId}`)}
+                    onClick={() => navigate(`/receipt/${resultData.paymentId}${resultData.receiptToken ? `?token=${encodeURIComponent(resultData.receiptToken)}` : ''}`)}
                   >
                     <FileText size={16} />
                     <span>View Receipt</span>
                   </button>
                 )}
 
-                {resultData.paymentId && method === 'easebuzz' && (resultData.status === 'FAILED' || resultData.status === 'TIMEOUT' || resultData.status === 'CANCELLED') && (
+                {resultData.paymentId && resultData.status !== 'SUCCESS' && (
                   <button
                     type="button"
-                    className="btn-danger"
+                    className="btn-secondary"
                     disabled={regenerating}
                     onClick={handleRegenerate}
-                    style={{ backgroundColor: '#ef4444', color: '#ffffff', borderColor: '#dc2626' }}
                   >
                     <RefreshCw size={16} className={regenerating ? 'spin' : ''} />
-                    <span>{regenerating ? 'Regenerating...' : 'Regenerate Checkout'}</span>
+                    <span>{regenerating ? 'Regenerating...' : 'Retry / Regenerate on Same Bill'}</span>
+                  </button>
+                )}
+
+                {billSession.masterRef && (
+                  <button type="button" className="btn-text" onClick={startNewBill}>
+                    Start New Bill ({billSession.masterRef})
                   </button>
                 )}
               </div>
