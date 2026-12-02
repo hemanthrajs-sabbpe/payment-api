@@ -709,6 +709,175 @@ public class MasterTransactionService {
     // 4. AUTHORIZATION, QUERYING & UNIFIED TRANSACTION HISTORY
     // =========================================================================
 
+    public record AllPaymentItem(
+            String recordType,
+            Long id,
+            Long masterTransactionId,
+            String masterRef,
+            Long paymentId,
+            Integer attemptNumber,
+            String transactionMode,
+            String status,
+            String gatewayProvider,
+            String paymentMethod,
+            BigDecimal amount,
+            String currencyCode,
+            String customerName,
+            String orderRef,
+            String providerRef,
+            LocalDateTime createdAt
+    ) {}
+
+    public record AllPaymentsPageResponse(
+            List<AllPaymentItem> content,
+            int page,
+            int size,
+            long totalElements,
+            int totalPages
+    ) {}
+
+    @Transactional(readOnly = true)
+    public AllPaymentsPageResponse queryAllPayments(
+            int page,
+            int size,
+            String status,
+            String provider,
+            String method,
+            LocalDate fromDate,
+            LocalDate toDate,
+            String search) {
+
+        Long userId = currentUserService.getCurrentUserId();
+        Set<String> authorizedOrgIds = getAuthorizedOrganizationIds(userId);
+
+        Specification<MasterTransaction> spec = (root, query, cb) -> {
+            List<Predicate> preds = new ArrayList<>();
+            preds.add(root.get("ownershipStatus").in(
+                    MasterTransaction.OWNERSHIP_ASSIGNED, MasterTransaction.OWNERSHIP_RECONCILED));
+            Predicate userOwned = cb.equal(root.get("createdByUserId"), userId);
+            if (authorizedOrgIds.isEmpty()) {
+                preds.add(userOwned);
+            } else {
+                preds.add(cb.or(userOwned, root.get("organizationId").in(authorizedOrgIds)));
+            }
+            return cb.and(preds.toArray(new Predicate[0]));
+        };
+
+        List<MasterTransaction> masters = masterRepository.findAll(spec, Sort.by(Sort.Direction.DESC, "createdAt", "id"));
+        List<Long> masterIds = masters.stream().map(MasterTransaction::getId).toList();
+        Map<Long, List<PaymentAttempt>> attemptsByMaster = new HashMap<>();
+        if (!masterIds.isEmpty()) {
+            for (PaymentAttempt pa : attemptRepository.findByMasterTransactionIdInOrderByAttemptNumberAsc(masterIds)) {
+                attemptsByMaster.computeIfAbsent(pa.getMasterTransactionId(), k -> new ArrayList<>()).add(pa);
+            }
+        }
+
+        String statusFilter = isBlank(status) ? null : status.trim().toUpperCase(Locale.ROOT);
+        String providerFilter = isBlank(provider) ? null : provider.trim().toUpperCase(Locale.ROOT);
+        String methodFilter = isBlank(method) ? null : method.trim().toUpperCase(Locale.ROOT);
+        String searchFilter = isBlank(search) ? null : search.trim().toLowerCase(Locale.ROOT);
+        LocalDateTime fromDt = fromDate != null ? fromDate.atStartOfDay() : null;
+        LocalDateTime toDt = toDate != null ? toDate.plusDays(1).atStartOfDay() : null;
+
+        List<AllPaymentItem> merged = new ArrayList<>();
+        for (MasterTransaction m : masters) {
+            List<PaymentAttempt> mAttempts = attemptsByMaster.getOrDefault(m.getId(), List.of());
+            String masterProvider = mAttempts.isEmpty() ? null : mAttempts.get(mAttempts.size() - 1).getGatewayProvider();
+            AllPaymentItem masterItem = new AllPaymentItem(
+                    "MASTER",
+                    m.getId(),
+                    m.getId(),
+                    m.getMasterRef(),
+                    null,
+                    null,
+                    m.getTransactionMode(),
+                    m.getStatus(),
+                    masterProvider,
+                    m.getPaymentMethodSummary(),
+                    m.getBillAmount(),
+                    m.getCurrencyCode(),
+                    m.getCustomerName(),
+                    m.getOriginalOrderRef(),
+                    null,
+                    m.getCreatedAt()
+            );
+            if (matchesAllPaymentFilter(masterItem, statusFilter, providerFilter, methodFilter, fromDt, toDt, searchFilter)) {
+                merged.add(masterItem);
+            }
+            for (PaymentAttempt pa : mAttempts) {
+                AllPaymentItem attemptItem = new AllPaymentItem(
+                        "ATTEMPT",
+                        pa.getId(),
+                        m.getId(),
+                        m.getMasterRef(),
+                        pa.getPaymentId(),
+                        pa.getAttemptNumber(),
+                        m.getTransactionMode(),
+                        pa.getStatus(),
+                        pa.getGatewayProvider(),
+                        pa.getPaymentMethod(),
+                        pa.getAttemptAmount(),
+                        m.getCurrencyCode(),
+                        m.getCustomerName(),
+                        pa.getMerchantOrderRef(),
+                        pa.getProviderTransactionRef(),
+                        pa.getCreatedAt()
+                );
+                if (matchesAllPaymentFilter(attemptItem, statusFilter, providerFilter, methodFilter, fromDt, toDt, searchFilter)) {
+                    merged.add(attemptItem);
+                }
+            }
+        }
+
+        merged.sort((a, b) -> {
+            int cmp = Comparator.nullsLast(Comparator.<LocalDateTime>reverseOrder()).compare(a.createdAt(), b.createdAt());
+            if (cmp != 0) return cmp;
+            return Long.compare(b.id() != null ? b.id() : 0L, a.id() != null ? a.id() : 0L);
+        });
+
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.min(Math.max(size, 1), 100);
+        int fromIdx = Math.min(safePage * safeSize, merged.size());
+        int toIdx = Math.min(fromIdx + safeSize, merged.size());
+        int totalPages = (int) Math.ceil((double) merged.size() / safeSize);
+
+        return new AllPaymentsPageResponse(merged.subList(fromIdx, toIdx), safePage, safeSize, merged.size(), totalPages);
+    }
+
+    private boolean matchesAllPaymentFilter(
+            AllPaymentItem item,
+            String statusFilter,
+            String providerFilter,
+            String methodFilter,
+            LocalDateTime fromDt,
+            LocalDateTime toDt,
+            String searchFilter) {
+        if (statusFilter != null && (item.status() == null || !item.status().equalsIgnoreCase(statusFilter))) {
+            return false;
+        }
+        if (providerFilter != null && (item.gatewayProvider() == null || !item.gatewayProvider().equalsIgnoreCase(providerFilter))) {
+            return false;
+        }
+        if (methodFilter != null && (item.paymentMethod() == null || !item.paymentMethod().equalsIgnoreCase(methodFilter))) {
+            return false;
+        }
+        if (fromDt != null && (item.createdAt() == null || item.createdAt().isBefore(fromDt))) {
+            return false;
+        }
+        if (toDt != null && (item.createdAt() == null || !item.createdAt().isBefore(toDt))) {
+            return false;
+        }
+        if (searchFilter != null) {
+            boolean hit = (item.masterRef() != null && item.masterRef().toLowerCase(Locale.ROOT).contains(searchFilter))
+                    || (item.orderRef() != null && item.orderRef().toLowerCase(Locale.ROOT).contains(searchFilter))
+                    || (item.providerRef() != null && item.providerRef().toLowerCase(Locale.ROOT).contains(searchFilter))
+                    || (item.customerName() != null && item.customerName().toLowerCase(Locale.ROOT).contains(searchFilter))
+                    || (item.paymentId() != null && String.valueOf(item.paymentId()).contains(searchFilter));
+            if (!hit) return false;
+        }
+        return true;
+    }
+
     @Transactional(readOnly = true)
     public MasterPageResponse queryMasterTransactions(
             int page,

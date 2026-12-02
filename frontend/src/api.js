@@ -248,6 +248,17 @@ export function getMasterLedger(params = {}) {
   return apiRequest(`/master-transactions${query ? `?${query}` : ''}`)
 }
 
+export function getAllPayments(params = {}) {
+  const qs = new URLSearchParams()
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      qs.set(k, String(v).trim())
+    }
+  })
+  const query = qs.toString()
+  return apiRequest(`/master-transactions/all-payments${query ? `?${query}` : ''}`)
+}
+
 export function getMasterLedgerDetail(masterIdOrRef) {
   return apiRequest(`/master-transactions/${encodeURIComponent(masterIdOrRef)}`)
 }

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { getMasterLedger, getMasterLedgerDetail, getPayments } from '../api'
+import { getMasterLedger, getMasterLedgerDetail, getAllPayments, getPayments } from '../api'
 import {
   RefreshCw,
   FileText,
@@ -38,6 +38,7 @@ export default function TransactionsPage() {
 
   // Paginated Master Ledger state
   const [ledger, setLedger] = useState({ content: [], page: 0, size: 15, totalElements: 0, totalPages: 0 })
+  const [allPayments, setAllPayments] = useState({ content: [], page: 0, size: 15, totalElements: 0, totalPages: 0 })
   const [filters, setFilters] = useState({
     page: 0,
     size: 15,
@@ -102,6 +103,31 @@ export default function TransactionsPage() {
       setPaymentsLoading(false)
     }
   }, [])
+
+  const loadAllPayments = useCallback(async (activeFilters) => {
+    setLoading(true)
+    setError('')
+    try {
+      const data = await getAllPayments(activeFilters)
+      setAllPayments({
+        content: Array.isArray(data?.content) ? data.content : [],
+        page: data?.page ?? 0,
+        size: data?.size ?? 15,
+        totalElements: data?.totalElements ?? 0,
+        totalPages: data?.totalPages ?? 0
+      })
+    } catch (err) {
+      setError(err.message || 'Unable to load all payments')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view === 'all') {
+      loadAllPayments(filters)
+    }
+  }, [view, filters, loadAllPayments])
 
   useEffect(() => {
     let active = true
@@ -218,6 +244,14 @@ export default function TransactionsPage() {
             <CreditCard size={15} style={{ display: 'inline', verticalAlign: -2, marginRight: 6 }} />
             <span>Individual Attempts (Payments)</span>
             {payments.length > 0 && <span className="tab-pill-count">{payments.length}</span>}
+          </button>
+          <button
+            className={`tab-pill ${view === 'all' ? 'active' : ''}`}
+            onClick={() => setView('all')}
+          >
+            <Layers size={15} style={{ display: 'inline', verticalAlign: -2, marginRight: 6 }} />
+            <span>All Payments</span>
+            {allPayments.totalElements > 0 && <span className="tab-pill-count">{allPayments.totalElements}</span>}
           </button>
         </div>
 
@@ -403,6 +437,76 @@ export default function TransactionsPage() {
                   <button
                     className="btn-secondary btn-sm"
                     disabled={ledger.page + 1 >= ledger.totalPages || loading}
+                    onClick={() => setFilters((p) => ({ ...p, page: p.page + 1 }))}
+                  >
+                    Next <ChevronRight size={14} style={{ display: 'inline', verticalAlign: -2 }} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {view === 'all' && (
+          <>
+            <div className="table-wrapper">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Master Ref</th>
+                    <th>Attempt / Payment</th>
+                    <th>Mode</th>
+                    <th>Provider / Method</th>
+                    <th>Customer</th>
+                    <th>Amount</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {loading ? (
+                    <tr><td colSpan="9" className="table-empty">Loading all payments...</td></tr>
+                  ) : allPayments.content.length === 0 ? (
+                    <tr><td colSpan="9" className="table-empty">No matching payments found.</td></tr>
+                  ) : allPayments.content.map((row) => (
+                    <tr key={`${row.recordType}-${row.id}`}>
+                      <td>
+                        <span className={`badge ${row.recordType === 'MASTER' ? 'status-success' : 'status-pending'}`}>
+                          {row.recordType}
+                        </span>
+                      </td>
+                      <td><strong>{row.masterRef || '—'}</strong></td>
+                      <td>
+                        {row.recordType === 'ATTEMPT'
+                          ? `#${row.attemptNumber ?? '—'} (Pay #${row.paymentId ?? '—'})`
+                          : (row.orderRef || '—')}
+                      </td>
+                      <td>{row.transactionMode || '—'}</td>
+                      <td>{row.gatewayProvider || '—'} / {row.paymentMethod || '—'}</td>
+                      <td>{row.customerName || '—'}</td>
+                      <td>{money(row.amount)}</td>
+                      <td><span className={`badge ${badgeClassFor(row.status)}`}>{row.status}</span></td>
+                      <td>{formatDate(row.createdAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {allPayments.totalPages > 1 && (
+              <div className="pagination-bar">
+                <span>Page {allPayments.page + 1} of {allPayments.totalPages} ({allPayments.totalElements} records)</span>
+                <div className="pagination-actions">
+                  <button
+                    className="btn-secondary btn-sm"
+                    disabled={allPayments.page <= 0 || loading}
+                    onClick={() => setFilters((p) => ({ ...p, page: Math.max(0, p.page - 1) }))}
+                  >
+                    <ChevronLeft size={14} style={{ display: 'inline', verticalAlign: -2 }} /> Prev
+                  </button>
+                  <button
+                    className="btn-secondary btn-sm"
+                    disabled={allPayments.page + 1 >= allPayments.totalPages || loading}
                     onClick={() => setFilters((p) => ({ ...p, page: p.page + 1 }))}
                   >
                     Next <ChevronRight size={14} style={{ display: 'inline', verticalAlign: -2 }} />

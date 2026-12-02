@@ -79,6 +79,20 @@ public class MasterTransactionController {
                         page, size, status, provider, method, mode, fromDate, toDate, search));
     }
 
+    @GetMapping("/all-payments")
+    public ResponseEntity<MasterTransactionService.AllPaymentsPageResponse> getAllPayments(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String provider,
+            @RequestParam(required = false) String method,
+            @RequestParam(required = false) LocalDate fromDate,
+            @RequestParam(required = false) LocalDate toDate,
+            @RequestParam(required = false) String search) {
+        return ResponseEntity.ok(masterTransactionService.queryAllPayments(
+                page, size, status, provider, method, fromDate, toDate, search));
+    }
+
     @GetMapping("/{masterIdOrRef}")
     public ResponseEntity<MasterTransactionService.MasterDetailDto> getMasterTransactionDetail(
             @PathVariable String masterIdOrRef) {

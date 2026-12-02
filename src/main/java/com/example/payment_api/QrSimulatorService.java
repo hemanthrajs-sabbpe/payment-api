@@ -479,6 +479,40 @@ public class QrSimulatorService {
      * When TIMEOUT occurs, the transaction commits successfully without throwing an exception.
      */
     @Transactional
+    private QrProcessResult processStandaloneOutcome(Long masterId, Long paymentId, String action) {
+        if (paymentId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "paymentId is required for standalone QR outcome");
+        }
+        MasterTransaction master = masterRepository.findByIdForUpdate(masterId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Master transaction not found: " + masterId));
+        if (!MasterTransaction.MODE_STANDALONE.equals(master.getTransactionMode())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Master transaction is not STANDALONE");
+        }
+        PaymentAttempt attempt = attemptRepository.findByPaymentIdForUpdate(paymentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment attempt not found for payment: " + paymentId));
+        if (!master.getId().equals(attempt.getMasterTransactionId())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Payment does not belong to master transaction");
+        }
+        Payment payment = paymentRepository.findByIdForUpdate(paymentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payment not found: " + paymentId));
+
+        String targetStatus = "SUCCESS".equalsIgnoreCase(action) ? "SUCCESS" : "FAILED";
+        if (!targetStatus.equalsIgnoreCase(payment.getStatus())) {
+            payment.setStatus(targetStatus);
+            paymentRepository.save(payment);
+            masterTransactionService.syncAttemptAndMasterForPayment(
+                    paymentId, targetStatus, payment.getTransactionId(), null, "QR_SIMULATOR", null);
+        }
+
+        return new QrProcessResult(
+                targetStatus,
+                null,
+                null,
+                BigDecimal.valueOf(payment.getAmount()),
+                "SUCCESS".equals(targetStatus) ? "Standalone QR payment succeeded" : "Standalone QR payment failed"
+        );
+    }
+
     public QrProcessResult processOutcome(String rawToken, Long paymentId, String action) {
         ensureSimulatorEnabled();
 
@@ -488,6 +522,9 @@ public class QrSimulatorService {
 
         // 1. Non-locking token decode & validation to discover identifiers
         ParsedToken parsed = parseAndVerifyToken(rawToken);
+        if (parsed.splitId() == 0L) {
+            return processStandaloneOutcome(parsed.allocationId(), paymentId, action);
+        }
         String tokenHash = hashToken(rawToken);
 
         SplitSession readSession = sessionRepository.findByQrTokenHash(tokenHash)
